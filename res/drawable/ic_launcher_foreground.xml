@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 居中圆角聊天气泡（严格位于 28..80 安全区内，顺时针无自交） -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M40,28 L68,28 C74.6,28 80,33.4 80,40 L80,54 C80,60.6 74.6,66 68,66 L46,66 L35.2,74.2 C34.1,75.0 32.6,74.2 32.8,72.9 L34.2,65.2 C30.5,63.3 28,59.0 28,54 L28,40 C28,33.4 33.4,28 40,28 Z" />
+
+    <!-- 气泡内两条文字胶囊 -->
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M40,40 L68,40 C69.4,40 70.5,41.1 70.5,42.5 C70.5,43.9 69.4,45 68,45 L40,45 C38.6,45 37.5,43.9 37.5,42.5 C37.5,41.1 38.6,40 40,40 Z" />
+    <path
+        android:fillColor="#6CDCA0"
+        android:pathData="M40,50.5 L57,50.5 C58.4,50.5 59.5,51.6 59.5,53 C59.5,54.4 58.4,55.5 57,55.5 L40,55.5 C38.6,55.5 37.5,54.4 37.5,53 C37.5,51.6 38.6,50.5 40,50.5 Z" />
+
+    <!-- 右下角导出徽章（圆心 70,66 半径 13，完整落于安全区内） -->
+    <path
+        android:fillColor="#069E4E"
+        android:pathData="M70,53 A13,13 0 1,0 70,79 A13,13 0 1,0 70,53 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M70,55.4 A10.6,10.6 0 1,0 70,76.6 A10.6,10.6 0 1,0 70,55.4 Z" />
+
+    <!-- 居中向下导出箭头 -->
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M68.4,59.8 L71.6,59.8 L71.6,66.4 L74.6,63.4 L76.7,65.5 L70.0,72.2 L63.3,65.5 L65.4,63.4 L68.4,66.4 Z" />
+</vector>
