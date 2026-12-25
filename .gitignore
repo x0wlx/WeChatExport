@@ -1,5 +1,25 @@
+# 构建与 Gradle 产物
 build/
-*.apk
+.gradle/
+local.properties
+
+# 签名密钥与安装包
 *.jks
 *.keystore
+*.apk
+
+# 本地测试聊天记录与导出日志
+*.zip
+*.db
+*.db-wal
+*.db-shm
+log.txt
+config.txt
+contacts.tsv
+微信记录*/
+微信导出/
+
+# 系统与 IDE 文件
 .DS_Store
+.idea/
+*.iml
