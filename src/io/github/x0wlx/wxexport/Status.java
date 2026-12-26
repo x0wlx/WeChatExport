@@ -23,7 +23,7 @@ public class Status {
     public static final String ACTION_EXPORT_NOW = TARGET_PKG + ".ACTION_EXPORT_NOW";
 
     public interface Listener {
-        void onExportNow(int days, List<String> talkers);
+        void onExportNow(long startMs, long endMs, List<String> talkers);
         void onLoadContacts();
     }
 
@@ -65,9 +65,10 @@ public class Status {
                         String act = intent.getAction();
                         Listener cb = listener;
                         if (ACTION_EXPORT_NOW.equals(act)) {
-                            int days = intent.getIntExtra("days", 0);
+                            long startMs = intent.getLongExtra("startMs", 0L);
+                            long endMs = intent.getLongExtra("endMs", 0L);
                             ArrayList<String> talkers = intent.getStringArrayListExtra("talkers");
-                            if (cb != null) cb.onExportNow(days, talkers);
+                            if (cb != null) cb.onExportNow(startMs, endMs, talkers);
                         } else if (ACTION_LOAD_CONTACTS.equals(act)) {
                             if (cachedContactsTsv.length() > 0) emitContacts(cachedContactsTsv);
                             if (cb != null) cb.onLoadContacts();
@@ -91,6 +92,11 @@ public class Status {
         stage = "已挂载";
         detail = "模块已注入微信进程，正在准备导出";
         emit();
+    }
+
+    public static void resetProgress() {
+        cur = 0;
+        total = 0;
     }
 
     public static void stage(String newStage, String newDetail) {
@@ -182,11 +188,12 @@ public class Status {
         }
     }
 
-    public static void requestExportNow(Context uiCtx, int days, ArrayList<String> talkers) {
+    public static void requestExportNow(Context uiCtx, long startMs, long endMs, ArrayList<String> talkers) {
         try {
             Intent i = new Intent(ACTION_EXPORT_NOW);
             i.setPackage(WECHAT_PKG);
-            i.putExtra("days", days);
+            i.putExtra("startMs", startMs);
+            i.putExtra("endMs", endMs);
             if (talkers != null && !talkers.isEmpty()) {
                 i.putStringArrayListExtra("talkers", talkers);
             }

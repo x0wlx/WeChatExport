@@ -25,10 +25,9 @@ import java.util.zip.ZipOutputStream;
 
 /**
  * 微信 8.0.81 纯文字 + 语音转文字全量导出器：
- *   - 已移除图片/媒体文件打包，仅保留消息时间线中的 [图片]/[视频]/[表情] 占位，稳定极速；
- *   - 语音转文字同时提取 VoiceTransText(msgId/cmsgId/msgSvrId) 与 message.transContent（及可选 ASR）；
- *   - 分页查询（每次 2000 条，避开大 BLOB）+ 流式写盘，不漏消息、不 OOM；
- *   - 支持按选定联系人/群聊过滤导出（filterTalkers 为空时导出全部会话）。
+ *   - 支持按天精度自定义起止时间段 [startMs, endMs]（0 表示不限）；
+ *   - 支持按选定联系人/群聊过滤导出（filterTalkers 为空时导出全部会话）；
+ *   - 分页流式查询（每次 2000 条，避开大 BLOB），同时提取 VoiceTransText 与 message.transContent。
  */
 public class Exporter {
 
@@ -48,20 +47,25 @@ public class Exporter {
     private final Map<String, Integer> voiceLenMs = new HashMap<String, Integer>();
 
     private int msgTotal = 0, voiceTotal = 0, voiceTextHit = 0, chatTotal = 0;
+    private boolean emptyResult = false;
+    private String publishedLocation = "";
 
-    private final int days;
+    private final long startMs;
+    private final long endMs;
     private final Set<String> selectedTalkers;
     private final Asr asr;
     private final Map<String, String> asrText = new HashMap<String, String>();
     private final Map<String, File> resolveCache = new HashMap<String, File>();
 
-    public Exporter(Context ctx, Db db, File userDir, StringBuilder log, int days,
-                    Asr asr, List<String> filterTalkers, Runnable flushLogCb) {
+    public Exporter(Context ctx, Db db, File userDir, StringBuilder log,
+                    long startMs, long endMs, Asr asr,
+                    List<String> filterTalkers, Runnable flushLogCb) {
         this.ctx = ctx;
         this.db = db;
         this.userDir = userDir;
         this.log = log;
-        this.days = days;
+        this.startMs = startMs > 0 ? startMs : 0L;
+        this.endMs = endMs > 0 ? endMs : 0L;
         this.asr = asr;
         this.flushLogCb = flushLogCb;
         if (filterTalkers != null && !filterTalkers.isEmpty()) {
@@ -71,9 +75,44 @@ public class Exporter {
         }
     }
 
-    private long sinceMs() {
-        if (days <= 0) return 0L;
-        return System.currentTimeMillis() - days * 86400000L;
+    public boolean isEmptyResult() {
+        return emptyResult;
+    }
+
+    public String getPublishedLocation() {
+        return publishedLocation;
+    }
+
+    public int getChatTotal() {
+        return chatTotal;
+    }
+
+    public int getMsgTotal() {
+        return msgTotal;
+    }
+
+    public static String formatRangeLabel(long startMs, long endMs) {
+        if (startMs <= 0 && endMs <= 0) return "全部时间";
+        SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        if (startMs > 0 && endMs > 0) {
+            String s = df.format(new Date(startMs));
+            String e = df.format(new Date(endMs));
+            return s.equals(e) ? s : (s + " 至 " + e);
+        }
+        if (startMs > 0) return df.format(new Date(startMs)) + " 起";
+        return "截至 " + df.format(new Date(endMs));
+    }
+
+    private String rangeFileTag() {
+        if (startMs <= 0 && endMs <= 0) return "";
+        SimpleDateFormat df = new SimpleDateFormat("yyyyMMdd", Locale.US);
+        if (startMs > 0 && endMs > 0) {
+            String s = df.format(new Date(startMs));
+            String e = df.format(new Date(endMs));
+            return "_" + (s.equals(e) ? s : (s + "-" + e));
+        }
+        if (startMs > 0) return "_" + df.format(new Date(startMs)) + "起";
+        return "_至" + df.format(new Date(endMs));
     }
 
     /** 读取全部会话列表（给界面「选择联系人」用）：每行 talker\t显示名\t消息数\t最后时间 */
@@ -145,7 +184,8 @@ public class Exporter {
             workDir.mkdirs();
         }
         String scopeTag = selectedTalkers == null ? "全部" : ("选定" + selectedTalkers.size() + "人");
-        File zipFile = new File(root, "微信记录_纯文字_" + scopeTag + "_" + ts + ".zip");
+        String rangeLabel = formatRangeLabel(startMs, endMs);
+        File zipFile = new File(root, "微信记录_纯文字_" + scopeTag + rangeFileTag() + "_" + ts + ".zip");
 
         displayName.putAll(loadContactsMap(db));
         harvestVoiceText();
@@ -154,16 +194,21 @@ public class Exporter {
         boolean hasTransCol = hasColumn("message", "transContent");
         boolean hasImgCol = hasColumn("message", "imgPath");
         boolean hasSvrCol = hasColumn("message", "msgSvrId");
-        say("导出模式: 纯文字+语音转文字 | 范围: " + scopeTag + " | 联系人: " + displayName.size()
-                + " | 语音转文字索引: " + voiceText.size() + " | 语音时长: " + voiceLenMs.size());
+        say("导出配置: 纯文字+语音转文字 | 对象: " + scopeTag + " | 时间: " + rangeLabel
+                + " | 联系人: " + displayName.size() + " | 语音转文字索引: " + voiceText.size());
+
+        List<String> talkers = listTalkers();
+        say("符合条件的会话数: " + talkers.size());
+        if (talkers.isEmpty()) {
+            emptyResult = true;
+            cleanDir(workDir);
+            return null;
+        }
 
         zos = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(zipFile)));
         try {
-            List<String> talkers = listTalkers();
-            say("待导出会话数: " + talkers.size());
-
             StringBuilder index = new StringBuilder();
-            index.append(head("微信聊天记录（纯文字 · " + scopeTag + "）"));
+            index.append(head("微信聊天记录（" + scopeTag + " · " + rangeLabel + "）"));
             index.append("<div class='list'>");
 
             int done = 0;
@@ -184,8 +229,8 @@ public class Exporter {
                 done++;
                 try {
                     Status.progress(done, talkers.size(),
-                            "导出会话 " + done + "/" + talkers.size() + "：" + name
-                                    + "（消息 " + msgTotal + "，语音 " + voiceTotal + "，转文字 " + voiceTextHit + "）");
+                            "正在导出 " + done + "/" + talkers.size() + "：" + name
+                                    + "（消息 " + msgTotal + "，语音转文字 " + voiceTextHit + "/" + voiceTotal + "）");
                 } catch (Throwable ignored) {
                 }
                 if (done % 20 == 0 && flushLogCb != null) {
@@ -195,13 +240,14 @@ public class Exporter {
                     }
                 }
             }
-            index.append("</div><p class='sum'>共 ").append(chatTotal).append(" 个会话，")
+            index.append("</div><p class='sum'>时间范围：").append(esc(rangeLabel))
+                    .append(" · 共 ").append(chatTotal).append(" 个会话，")
                     .append(msgTotal).append(" 条消息，")
                     .append(voiceTotal).append(" 条语音（其中 ").append(voiceTextHit).append(" 条含转文字）")
                     .append("</p></body></html>");
             putEntry("微信记录/index.html", index.toString().getBytes("UTF-8"));
             putEntry("微信记录/语音转文字.txt", voiceTextDump().getBytes("UTF-8"));
-            say("统计: 会话 " + chatTotal + " 消息 " + msgTotal + " 语音 " + voiceTotal + " 有转文字 " + voiceTextHit);
+            say("统计: 会话 " + chatTotal + " | 消息 " + msgTotal + " | 语音 " + voiceTotal + " (含转文字 " + voiceTextHit + ")");
         } finally {
             try {
                 zos.close();
@@ -209,8 +255,17 @@ public class Exporter {
             }
             cleanDir(workDir);
         }
-        File out = publish(zipFile);
-        say("已放到: " + (out == null ? "失败" : out.getAbsolutePath()));
+
+        if (chatTotal == 0) {
+            emptyResult = true;
+            try {
+                zipFile.delete();
+            } catch (Throwable ignored) {
+            }
+            return null;
+        }
+
+        publish(zipFile);
         return zipFile;
     }
 
@@ -247,7 +302,6 @@ public class Exporter {
             Pattern p = Pattern.compile("(?i)(voice.?trans|voice2txt|v2t|voice.*text|text.*voice)");
             for (String t : tables) {
                 if (!p.matcher(t).find()) continue;
-                say("发现语音转文字表: " + t);
                 Cur r = db.raw("SELECT * FROM " + t);
                 if (r == null) continue;
                 int cnt = 0;
@@ -267,10 +321,10 @@ public class Exporter {
                 } finally {
                     r.close();
                 }
-                say("从 " + t + " 读取转写 " + cnt + " 条");
+                say("已读取语音转文字表 " + t + "（" + cnt + " 条）");
             }
         } catch (Throwable e) {
-            say("找转写表失败: " + e);
+            say("读取语音转文字表失败: " + e);
         }
     }
 
@@ -304,13 +358,24 @@ public class Exporter {
         return null;
     }
 
+    private String buildTimeWhere(boolean leadingAnd) {
+        StringBuilder sb = new StringBuilder();
+        if (startMs > 0) {
+            sb.append(leadingAnd ? " AND " : " WHERE ").append("createTime >= ").append(startMs);
+            leadingAnd = true;
+        }
+        if (endMs > 0) {
+            sb.append(leadingAnd ? " AND " : " WHERE ").append("createTime <= ").append(endMs);
+        }
+        return sb.toString();
+    }
+
     private List<String> listTalkers() {
         List<String> out = new ArrayList<String>();
-        long since = sinceMs();
         try {
-            String sql = since > 0
-                    ? "SELECT talker, max(createTime) m FROM message WHERE createTime > " + since + " GROUP BY talker ORDER BY m DESC"
-                    : "SELECT talker, max(createTime) m FROM message GROUP BY talker ORDER BY m DESC";
+            String sql = "SELECT talker, max(createTime) m FROM message"
+                    + buildTimeWhere(false)
+                    + " GROUP BY talker ORDER BY m DESC";
             Cur c = db.raw(sql);
             if (c != null) {
                 try {
@@ -325,7 +390,7 @@ public class Exporter {
                 }
             }
         } catch (Throwable e) {
-            say("列会话失败: " + e);
+            say("查询会话列表失败: " + e);
         }
         return out;
     }
@@ -341,7 +406,6 @@ public class Exporter {
         BufferedWriter wJson = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(fJson), "UTF-8"), 32 * 1024);
 
         boolean isGroup = talker != null && talker.endsWith("@chatroom");
-        long since = sinceMs();
         boolean first = true;
         int n = 0;
 
@@ -349,22 +413,26 @@ public class Exporter {
                 + (hasImgCol ? ", imgPath" : "")
                 + (hasSvrCol ? ", msgSvrId" : "")
                 + (hasTransCol ? ", transContent" : "");
+        String timeFilter = buildTimeWhere(true);
 
         try {
             wHtml.write(head(name));
             wJson.write("[");
 
-            long lastTime = since > 0 ? since - 1L : Long.MIN_VALUE;
+            long lastTime = Long.MIN_VALUE;
             long lastMsgId = Long.MIN_VALUE;
 
             while (true) {
                 String sql;
                 String[] args;
                 if (lastTime == Long.MIN_VALUE) {
-                    sql = "SELECT " + cols + " FROM message WHERE talker=? ORDER BY createTime ASC, msgId ASC LIMIT " + PAGE_SIZE;
+                    sql = "SELECT " + cols + " FROM message WHERE talker=?" + timeFilter
+                            + " ORDER BY createTime ASC, msgId ASC LIMIT " + PAGE_SIZE;
                     args = new String[]{talker};
                 } else {
-                    sql = "SELECT " + cols + " FROM message WHERE talker=? AND (createTime > ? OR (createTime = ? AND msgId > ?)) ORDER BY createTime ASC, msgId ASC LIMIT " + PAGE_SIZE;
+                    sql = "SELECT " + cols + " FROM message WHERE talker=?" + timeFilter
+                            + " AND (createTime > ? OR (createTime = ? AND msgId > ?))"
+                            + " ORDER BY createTime ASC, msgId ASC LIMIT " + PAGE_SIZE;
                     args = new String[]{talker, String.valueOf(lastTime), String.valueOf(lastTime), String.valueOf(lastMsgId)};
                 }
 
@@ -712,19 +780,20 @@ public class Exporter {
         return sb.toString();
     }
 
-    private File publish(File zip) {
-        if (zip == null || !zip.exists()) return null;
+    private void publish(File zip) {
+        if (zip == null || !zip.exists()) return;
         boolean ok = Out.copyFile(ctx, zip, zip.getName(), "application/zip");
         if (ok) {
-            say("已写入 " + Out.displayPath() + zip.getName());
+            publishedLocation = Out.displayPath() + zip.getName();
+            say("已保存至: " + publishedLocation);
             try {
                 zip.delete();
             } catch (Throwable ignored) {
             }
-            return zip;
+        } else {
+            publishedLocation = zip.getAbsolutePath();
+            say("写入公共目录失败，文件已保留在: " + publishedLocation);
         }
-        say("写 " + Out.displayPath() + " 失败，留在 " + zip.getAbsolutePath());
-        return zip;
     }
 
     private String uniqueSafeName(String name, String talker) {

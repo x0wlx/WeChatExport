@@ -9,7 +9,7 @@ BT="$SDK/build-tools/35.0.0"
 ANDROID_JAR="$SDK/platforms/android-35/android.jar"
 LIBJAR="$PWD/libs/libxposed-api-102.jar"
 OUT=build
-VER=2.3
+VER=2.4
 KS_PATH="${WXEXPORT_KS:-/tmp/build/ks/zaka.jks}"
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/meta/META-INF/xposed"

@@ -2,6 +2,7 @@ package io.github.x0wlx.wxexport;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.DatePickerDialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.DialogInterface;
@@ -24,6 +25,7 @@ import android.view.View;
 import android.view.Window;
 import android.widget.CheckBox;
 import android.widget.CompoundButton;
+import android.widget.DatePicker;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -33,6 +35,7 @@ import android.widget.Toast;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -41,7 +44,7 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * 模块主界面（纯文字 + 语音转文字导出 · 卡片式 UI）
+ * 模块主界面（纯文字 + 语音转文字导出 · 按天自定义时间段 + 选人导出）
  */
 public class MainActivity extends Activity {
 
@@ -60,11 +63,15 @@ public class MainActivity extends Activity {
     private static final int C_LOG_BG = Color.parseColor("#1D2228");
     private static final int C_LOG_FG = Color.parseColor("#D8E1EB");
 
-    private TextView tvBadge, tvStage, tvDetail, tvScope, tvPath, tvTime, tvLog;
+    private TextView tvBadge, tvStage, tvDetail, tvScope, tvDateRange, tvPath, tvTime, tvLog;
+    private TextView btnStartDate, btnEndDate;
     private ProgressBar progressBar;
     private BroadcastReceiver rx;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private long lastSeen = 0;
+
+    private String startDay = "";   // YYYY-MM-DD 或空（不限）
+    private String endDay = "";     // YYYY-MM-DD 或空（不限）
 
     private final List<ContactItem> contacts = new ArrayList<ContactItem>();
     private final Set<String> selectedTalkers = new LinkedHashSet<String>();
@@ -114,12 +121,25 @@ public class MainActivity extends Activity {
         Set<String> saved = sp.getStringSet("selected_talkers", null);
         selectedTalkers.clear();
         if (saved != null) selectedTalkers.addAll(saved);
+        startDay = str(sp.getString("start_day", ""));
+        endDay = str(sp.getString("end_day", ""));
     }
 
     private void saveSelection() {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putStringSet("selected_talkers", new HashSet<String>(selectedTalkers))
                 .apply();
+    }
+
+    private void saveDates() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("start_day", startDay)
+                .putString("end_day", endDay)
+                .apply();
+    }
+
+    private boolean isWeChatLive() {
+        return lastSeen > 0 && System.currentTimeMillis() - lastSeen < 7000;
     }
 
     private void parseContacts(String tsv) {
@@ -165,7 +185,7 @@ public class MainActivity extends Activity {
         titleCol.addView(tvTitle);
 
         TextView tvSub = new TextView(this);
-        tvSub.setText("纯文字 + 语音转文字 · v2.3");
+        tvSub.setText("纯文字 + 语音转文字 · v2.4");
         tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tvSub.setTextColor(C_SUB);
         tvSub.setPadding(0, dp(2), 0, 0);
@@ -215,8 +235,9 @@ public class MainActivity extends Activity {
 
         root.addView(statusCard, cardLp());
 
-        // 卡片 2：导出范围与操作按钮
+        // 卡片 2：导出对象、自定义时间段与操作按钮
         LinearLayout actionCard = makeCard();
+
         TextView lblScope = new TextView(this);
         lblScope.setText("导出对象");
         lblScope.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -227,18 +248,87 @@ public class MainActivity extends Activity {
         tvScope.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         tvScope.setTypeface(Typeface.DEFAULT_BOLD);
         tvScope.setTextColor(C_TEXT);
-        tvScope.setPadding(0, dp(4), 0, dp(14));
+        tvScope.setPadding(0, dp(4), 0, dp(12));
         actionCard.addView(tvScope);
+
+        // 自定义时间段（按天，调用系统 DatePickerDialog）
+        TextView lblDate = new TextView(this);
+        lblDate.setText("导出时间段（按天）");
+        lblDate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        lblDate.setTextColor(C_SUB);
+        actionCard.addView(lblDate);
+
+        tvDateRange = new TextView(this);
+        tvDateRange.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tvDateRange.setTypeface(Typeface.DEFAULT_BOLD);
+        tvDateRange.setTextColor(C_TEXT);
+        tvDateRange.setPadding(0, dp(4), 0, dp(8));
+        actionCard.addView(tvDateRange);
+
+        LinearLayout dateRow = new LinearLayout(this);
+        dateRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams dateRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dateRowLp.bottomMargin = dp(14);
+
+        btnStartDate = makePillButton("开始日期", C_BTN_SEC, C_TEXT);
+        btnStartDate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btnStartDate.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openDatePicker(true);
+            }
+        });
+        LinearLayout.LayoutParams d1Lp = new LinearLayout.LayoutParams(0, dp(38), 1.15f);
+        d1Lp.rightMargin = dp(8);
+        dateRow.addView(btnStartDate, d1Lp);
+
+        btnEndDate = makePillButton("结束日期", C_BTN_SEC, C_TEXT);
+        btnEndDate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btnEndDate.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openDatePicker(false);
+            }
+        });
+        LinearLayout.LayoutParams d2Lp = new LinearLayout.LayoutParams(0, dp(38), 1.15f);
+        d2Lp.rightMargin = dp(8);
+        dateRow.addView(btnEndDate, d2Lp);
+
+        TextView btnResetDate = makePillButton("全部", C_BTN_SEC, C_SUB);
+        btnResetDate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btnResetDate.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startDay = "";
+                endDay = "";
+                saveDates();
+                render();
+                Toast.makeText(MainActivity.this, "已重置为导出全部时间", Toast.LENGTH_SHORT).show();
+            }
+        });
+        LinearLayout.LayoutParams d3Lp = new LinearLayout.LayoutParams(0, dp(38), 0.7f);
+        dateRow.addView(btnResetDate, d3Lp);
+
+        actionCard.addView(dateRow, dateRowLp);
 
         // 主操作按钮：立即导出
         TextView btnExport = makePillButton("立即导出", C_GREEN, Color.WHITE);
         btnExport.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (!isWeChatLive()) {
+                    Status.pingWeChat(MainActivity.this);
+                    Toast.makeText(MainActivity.this, "未检测到微信运行，请先打开微信后再试", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                long sMs = dayToStartMs(startDay);
+                long eMs = dayToEndMs(endDay);
                 ArrayList<String> list = new ArrayList<String>(selectedTalkers);
-                Status.requestExportNow(MainActivity.this, 0, list);
-                String tip = list.isEmpty() ? "全部会话" : ("选定 " + list.size() + " 个会话");
-                Toast.makeText(MainActivity.this, "已开始导出（" + tip + "）", Toast.LENGTH_SHORT).show();
+                Status.requestExportNow(MainActivity.this, sMs, eMs, list);
+                String scopeTip = list.isEmpty() ? "全部会话" : ("选定 " + list.size() + " 个会话");
+                String rangeTip = Exporter.formatRangeLabel(sMs, eMs);
+                Toast.makeText(MainActivity.this, "已发送导出指令（" + scopeTip + " · " + rangeTip + "）", Toast.LENGTH_SHORT).show();
             }
         });
         LinearLayout.LayoutParams mainBtnLp = new LinearLayout.LayoutParams(
@@ -255,8 +345,13 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 if (contacts.isEmpty()) {
-                    Status.requestContacts(MainActivity.this);
-                    Toast.makeText(MainActivity.this, "正在从微信读取联系人，请稍候再点…", Toast.LENGTH_SHORT).show();
+                    if (!isWeChatLive()) {
+                        Status.pingWeChat(MainActivity.this);
+                        Toast.makeText(MainActivity.this, "未检测到微信运行，请先打开微信后再试", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Status.requestContacts(MainActivity.this);
+                        Toast.makeText(MainActivity.this, "正在向微信拉取联系人列表，请稍候再点…", Toast.LENGTH_SHORT).show();
+                    }
                 } else {
                     showContactPicker();
                 }
@@ -283,7 +378,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 Status.pingWeChat(MainActivity.this);
                 Status.requestContacts(MainActivity.this);
-                Toast.makeText(MainActivity.this, "正在刷新状态与联系人…", Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, "已发送刷新请求", Toast.LENGTH_SHORT).show();
                 render();
             }
         });
@@ -319,6 +414,74 @@ public class MainActivity extends Activity {
 
         sv.addView(root);
         return sv;
+    }
+
+    /** 调用 Android 原生 DatePickerDialog 按天选择开始/结束日期 */
+    private void openDatePicker(final boolean isStart) {
+        Calendar cal = Calendar.getInstance();
+        String curVal = isStart ? startDay : endDay;
+        int[] ymd = parseDay(curVal);
+        if (ymd != null) {
+            cal.set(ymd[0], ymd[1] - 1, ymd[2]);
+        }
+        DatePickerDialog dlg = new DatePickerDialog(
+                this,
+                new DatePickerDialog.OnDateSetListener() {
+                    @Override
+                    public void onDateSet(DatePicker view, int year, int month, int dayOfMonth) {
+                        String picked = String.format(Locale.US, "%04d-%02d-%02d", year, month + 1, dayOfMonth);
+                        if (isStart) {
+                            startDay = picked;
+                            if (endDay.length() > 0 && startDay.compareTo(endDay) > 0) {
+                                endDay = startDay;
+                            }
+                        } else {
+                            endDay = picked;
+                            if (startDay.length() > 0 && endDay.compareTo(startDay) < 0) {
+                                startDay = endDay;
+                            }
+                        }
+                        saveDates();
+                        render();
+                    }
+                },
+                cal.get(Calendar.YEAR),
+                cal.get(Calendar.MONTH),
+                cal.get(Calendar.DAY_OF_MONTH)
+        );
+        dlg.setTitle(isStart ? "选择开始日期" : "选择结束日期");
+        dlg.show();
+    }
+
+    private static int[] parseDay(String day) {
+        if (day == null || !day.matches("\\d{4}-\\d{2}-\\d{2}")) return null;
+        try {
+            return new int[]{
+                    Integer.parseInt(day.substring(0, 4)),
+                    Integer.parseInt(day.substring(5, 7)),
+                    Integer.parseInt(day.substring(8, 10))
+            };
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static long dayToStartMs(String day) {
+        int[] ymd = parseDay(day);
+        if (ymd == null) return 0L;
+        Calendar c = Calendar.getInstance();
+        c.set(ymd[0], ymd[1] - 1, ymd[2], 0, 0, 0);
+        c.set(Calendar.MILLISECOND, 0);
+        return c.getTimeInMillis();
+    }
+
+    private static long dayToEndMs(String day) {
+        int[] ymd = parseDay(day);
+        if (ymd == null) return 0L;
+        Calendar c = Calendar.getInstance();
+        c.set(ymd[0], ymd[1] - 1, ymd[2], 23, 59, 59);
+        c.set(Calendar.MILLISECOND, 999);
+        return c.getTimeInMillis();
     }
 
     private LinearLayout makeCard() {
@@ -483,7 +646,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         Status.requestContacts(MainActivity.this);
-                        Toast.makeText(MainActivity.this, "已请求微信刷新联系人列表…", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "已请求微信刷新联系人列表", Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -566,7 +729,7 @@ public class MainActivity extends Activity {
     private void render() {
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
         long ts = sp.getLong("ts", 0);
-        boolean live = lastSeen > 0 && System.currentTimeMillis() - lastSeen < 7000;
+        boolean live = isWeChatLive();
 
         GradientDrawable badgeBg = new GradientDrawable();
         badgeBg.setCornerRadius(dp(99));
@@ -596,6 +759,13 @@ public class MainActivity extends Activity {
             tvScope.setText("已选 " + selectedTalkers.size() + " 个（" + sb + "）");
         }
 
+        // 渲染时间范围与日期按钮文字
+        long sMs = dayToStartMs(startDay);
+        long eMs = dayToEndMs(endDay);
+        tvDateRange.setText(Exporter.formatRangeLabel(sMs, eMs));
+        btnStartDate.setText(startDay.length() > 0 ? startDay : "开始日期");
+        btnEndDate.setText(endDay.length() > 0 ? endDay : "结束日期");
+
         String stage = sp.getString("stage", "");
         String detail = sp.getString("detail", "");
         int cur = sp.getInt("cur", 0);
@@ -603,7 +773,7 @@ public class MainActivity extends Activity {
 
         if (stage.length() == 0) {
             tvStage.setText("等待微信启动");
-            tvDetail.setText("在 LSPosed 启用模块并勾选微信，强停重开微信后即可自动连接。");
+            tvDetail.setText("请在 LSPosed 启用模块并勾选微信，强停重开微信后即可自动连接。");
             progressBar.setVisibility(View.GONE);
         } else {
             String s = stage;
@@ -620,25 +790,25 @@ public class MainActivity extends Activity {
 
         String path = sp.getString("path", "");
         String zip = sp.getString("zip", "");
-        if (path.length() == 0 && zip.length() == 0) {
-            tvPath.setText("目录：内部存储/Documents/" + Out.DIR_NAME + "/");
+        String shownPath = path.length() > 0 ? path : ("内部存储/Documents/" + Out.DIR_NAME + "/");
+        if (zip.length() == 0) {
+            tvPath.setText("目录：" + shownPath);
         } else {
-            String s = "目录：" + path;
-            if (zip.length() > 0) s += "\n文件：" + zip;
-            tvPath.setText(s);
+            tvPath.setText("目录：" + shownPath + "\n文件：" + zip);
         }
 
         String logText = sp.getString("log", "");
         tvLog.setText(logText.length() == 0 ? "暂无日志，打开微信后将实时显示。" : logText.trim());
 
         if (ts > 0) {
-            tvTime.setText("更新于 " + new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date(ts)));
+            tvTime.setText("更新于 " + new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date(ts)));
         } else {
             tvTime.setText("");
         }
     }
 
     private void openExportDir() {
+        String savedPath = getSharedPreferences(PREFS, MODE_PRIVATE).getString("path", Out.displayPath());
         try {
             Uri uri = Uri.parse("content://com.android.externalstorage.documents/document/"
                     + Uri.encode("primary:Documents/" + Out.DIR_NAME));
@@ -647,7 +817,7 @@ public class MainActivity extends Activity {
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(i);
         } catch (Throwable e) {
-            Toast.makeText(this, "请到文件管理查看：" + Out.displayPath(), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "请到文件管理查看：" + savedPath, Toast.LENGTH_LONG).show();
         }
     }
 }

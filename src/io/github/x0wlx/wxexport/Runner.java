@@ -35,7 +35,7 @@ import javax.crypto.CipherInputStream;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * 主流程：定位目录 -> 优先复用微信进程内已开库 -> 推送联系人列表 -> 导出（默认纯文字+语音转文字）。
+ * 主流程：定位目录 -> 优先复用微信进程内已开库 -> 推送联系人列表 -> 按选定范围与时间段导出。
  */
 public class Runner {
 
@@ -44,7 +44,8 @@ public class Runner {
     private final Context ctx;
     private final ClassLoader cl;
     private final boolean force;
-    private final Integer overrideDays;
+    private final long customStartMs;
+    private final long customEndMs;
     private final List<String> filterTalkers;
 
     private File dataDir, microMsgDir, userDir, dbFile;
@@ -52,19 +53,20 @@ public class Runner {
     private String logHead = "";
 
     public Runner(Context c, ClassLoader cl) {
-        this(c, cl, false, null, null);
+        this(c, cl, false, 0L, 0L, null);
     }
 
     public Runner(Context c, ClassLoader cl, boolean force,
-                  Integer overrideDays, List<String> filterTalkers) {
+                  long startMs, long endMs, List<String> filterTalkers) {
         this.ctx = c;
         this.cl = cl;
         this.force = force;
-        this.overrideDays = overrideDays;
+        this.customStartMs = startMs;
+        this.customEndMs = endMs;
         this.filterTalkers = filterTalkers;
     }
 
-    /** 响应界面「选择联系人 / 刷新列表」请求：快速从活跃库拉出全部会话并广播给界面。 */
+    /** 响应界面「选择联系人 / 刷新」请求：快速从活跃库拉出全部会话并广播给界面。 */
     public static void pushContactsAsync(Context ctx, ClassLoader cl) {
         try {
             Db db = Db.attachLive(cl, "EnMicroMsg.db");
@@ -103,104 +105,108 @@ public class Runner {
 
     public void run() {
         if (!RUNNING.compareAndSet(false, true)) {
-            toast("微信记录导出正在进行中，请稍候…");
+            toast("正在导出中，请等待当前任务完成");
             return;
         }
         Db db = null;
         try {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            Status.resetProgress();
             logHead = "==== " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())
                     + " " + Build.MANUFACTURER + " " + Build.MODEL + " Android " + Build.VERSION.RELEASE
                     + (force ? " [手动触发]" : " [自动启动]") + "\n";
             say("模块已启动（" + FallbackHook.summary() + "）");
-            toast("微信记录导出：开始");
-            Status.stage("启动中", "模块已挂载，正在检查微信 8.0.81 环境");
+            Status.stage("连接中", "正在检查微信环境并接入数据库…");
             diag();
             flushLog();
 
             Map<String, String> cfg = readConfig();
-            final int days = overrideDays != null ? overrideDays.intValue() : parseInt(cfg.get("days"), 0);
+            final int cfgDays = parseInt(cfg.get("days"), 0);
             final int intervalH = parseInt(cfg.get("interval_hours"), 6);
             File root = rootDir(ctx);
             root.mkdirs();
             File trigger = new File(root, "trigger");
             File lastOk = new File(root, "last_ok");
 
-            Status.stage("定位数据库", "查找 MicroMsg 目录里的 EnMicroMsg.db");
             locate();
             if (dbFile == null) {
-                say("没找到 EnMicroMsg.db，先打开微信登录并聊两句再试");
+                say("未找到 EnMicroMsg.db，请先登录微信后再试");
                 flushLog();
-                toast("没找到微信数据库，请先登录微信再试");
-                Status.stage("失败", "没找到 EnMicroMsg.db");
+                toast("未找到微信数据库，请先登录微信");
+                Status.stage("未就绪", "未找到 EnMicroMsg.db，请先登录微信");
                 return;
             }
-            say("数据库: " + dbFile.getAbsolutePath() + "  " + (dbFile.length() / 1024 / 1024) + "MB");
+            say("数据库: " + dbFile.getAbsolutePath() + " (" + (dbFile.length() / 1024 / 1024) + "MB)");
             flushLog();
 
             // 通道一：优先复用微信进程内活跃库
-            Status.stage("接入数据库", "等待微信打开 EnMicroMsg.db（优先复用进程内活跃库）");
+            Status.stage("连接中", "正在复用微信进程内活跃数据库…");
             db = waitAttachLive(8000);
             if (db != null) {
-                say("已直接复用微信进程内活跃数据库，来源=" + db.source);
+                say("已复用微信进程内活跃数据库，来源=" + db.source);
             }
 
-            // 通道二：用 8.0.81 密钥规则独立只读开库
+            // 通道二：按 8.0.81 密钥规则独立只读开库
             if (db == null) {
                 List<String> uins = readUins();
                 say("候选 uin 数量: " + uins.size() + (uins.isEmpty() ? "" : "，首选=" + mask(uins.get(0))));
-                Status.stage("尝试开库", "按 8.0.81 密钥规则尝试只读打开 EnMicroMsg.db");
+                Status.stage("连接中", "正在尝试打开 EnMicroMsg.db…");
                 flushLog();
                 db = tryOpen(uins);
             }
 
             // 通道三：兜底等待 WCDB 1 / WCDB 2 钩子
             if (db == null) {
-                say("候选密钥未命中，等待微信打开数据库（WCDB1/WCDB2 双通道，最多 45 秒）");
+                say("候选密钥未命中，等待微信打开数据库（最多 45 秒）");
                 flushLog();
-                Status.stage("等待微信开库", "请保持微信在前台并点进任意聊天，等待捕获数据库（最多 45 秒）");
-                toast("正在等待微信打开数据库，请稍候…");
+                Status.stage("等待微信开库", "请保持微信在前台并点进任意聊天，等待捕获数据库…");
+                if (force) toast("正在等待微信打开数据库，请保持微信在前台…");
                 db = waitHookOrLive(45000);
             }
 
             if (db == null) {
                 say("开库失败：活跃库复用、密钥推导与钩子兜底均未成功");
                 flushLog();
-                toast("开库失败，日志已写到 " + Out.displayPath() + "log.txt");
+                toast("开库失败，请查看日志 " + Out.displayPath() + "log.txt");
                 Status.outPath(Out.displayPath());
-                Status.stage("失败", "开库失败，请查看模块内日志或 " + Out.displayPath() + "log.txt");
+                Status.stage("失败", "无法打开数据库，请查看下方日志");
                 return;
             }
 
             say("开库成功（通道=" + db.source + "）");
-            // 开库后立刻把全部联系人/会话列表同步给模块界面，方便随时选人
+            // 开库后立刻同步联系人列表给界面
             try {
                 String tsv = Exporter.dumpContactsTsv(db);
                 if (tsv != null && tsv.length() > 0) Status.emitContacts(tsv);
             } catch (Throwable ignored) {
             }
 
-            // 自动启动的冷却判断放在同步联系人之后，确保即使跳过导出也能在界面选人
+            // 自动启动冷却期内：仅同步联系人、跳过自动导出，不弹误导性“开始导出”提示
             if (!force && !trigger.exists() && lastOk.exists() && intervalH > 0) {
                 long age = System.currentTimeMillis() - lastOk.lastModified();
                 if (age < intervalH * 3600000L) {
-                    long remainMin = Math.max(1L, (intervalH * 3600000L - age) / 60000L);
-                    String msg = "距上次成功导出不到 " + intervalH + " 小时（还剩约 " + remainMin
-                            + " 分钟），已自动同步联系人。点「立即导出」或选人后可马上导出";
+                    String msg = "已同步联系人（距上次自动导出不足 " + intervalH + " 小时，已跳过；随时可点「立即导出」）";
                     say(msg);
                     Status.outPath(Out.displayPath());
-                    Status.stage("就绪", msg);
+                    Status.stage("已就绪", msg);
                     flushLog();
                     return;
                 }
             }
 
+            long startMs = customStartMs;
+            long endMs = customEndMs;
+            if (!force && startMs <= 0 && endMs <= 0 && cfgDays > 0) {
+                startMs = System.currentTimeMillis() - cfgDays * 86400000L;
+            }
+
             flushLog();
             stateLog(db);
-            Status.stage("开库成功", "数据库已解开（" + db.source + "），准备导出");
+            String rangeDesc = Exporter.formatRangeLabel(startMs, endMs);
+            toast("微信记录导出：开始（" + rangeDesc + "）");
+            Status.stage("导出中", "正在读取会话（" + rangeDesc + "）…");
 
-            Status.stage("导出中", "开始读取会话（纯文字 + 语音转文字）");
-            Exporter ex = new Exporter(ctx, db, userDir, log, days,
+            Exporter ex = new Exporter(ctx, db, userDir, log, startMs, endMs,
                     new Asr(cfg.get("asr_url"), cfg.get("asr_key")),
                     filterTalkers,
                     new Runnable() {
@@ -210,29 +216,37 @@ public class Runner {
                         }
                     });
             File zip = ex.exportAll();
-            say("导出完成: " + (zip == null ? "失败" : zip.getAbsolutePath()));
-            if (zip != null) {
+            if (ex.isEmptyResult()) {
+                String msg = "在「" + rangeDesc + "」范围内没有找到可导出的聊天记录";
+                say(msg);
+                Status.outPath(Out.displayPath());
+                Status.stage("无记录", msg);
+                toast("选定时间段或联系人内没有聊天记录");
+            } else if (zip != null) {
                 try {
                     lastOk.delete();
                     new FileOutputStream(lastOk).close();
                     trigger.delete();
                 } catch (Throwable ignored) {
                 }
+                String loc = ex.getPublishedLocation();
+                say("导出完成: " + (loc.length() > 0 ? loc : (Out.displayPath() + zip.getName())));
                 Status.zipPath(zip.getName());
                 Status.outPath(Out.displayPath());
-                Status.stage("完成", "已导出 " + zip.getName());
+                Status.stage("导出完成", "共 " + ex.getChatTotal() + " 个会话，" + ex.getMsgTotal() + " 条消息（" + rangeDesc + "）");
                 toast("导出完成：" + zip.getName());
             } else {
-                toast("导出失败，日志已保存");
+                say("导出失败：未生成压缩包");
+                toast("导出失败，请查看日志");
                 Status.outPath(Out.displayPath());
-                Status.stage("失败", "导出失败，日志已写出");
+                Status.stage("失败", "导出失败，请查看下方日志");
             }
             flushLog();
         } catch (Throwable e) {
             say("异常: " + e + "\n" + android.util.Log.getStackTraceString(e));
             flushLog();
-            toast("导出出错，日志已存到 " + Out.displayPath() + "log.txt");
-            Status.stage("出错", "导出异常: " + e);
+            toast("导出出错，请查看日志");
+            Status.stage("出错", "导出异常: " + e.getMessage());
         } finally {
             if (db != null) db.close();
             writeLog();
@@ -302,24 +316,16 @@ public class Runner {
                     rqSig = m.getParameterTypes()[0].getSimpleName() + "," + m.getParameterTypes()[1].getSimpleName();
                 }
             }
-            say("微信对照: WCDB1 SQLiteDatabase 在，openDatabase=" + nOpen + "，rawQuery=(" + rqSig + ")");
+            say("环境检测: WCDB1 在，openDatabase=" + nOpen + "，rawQuery=(" + rqSig + ")");
         } catch (Throwable e) {
-            say("微信对照: 没找到 WCDB1 SQLiteDatabase (" + e + ")");
+            say("环境检测: 未找到 WCDB1 (" + e + ")");
         }
         try {
             Class.forName("com.tencent.wcdb.core.Database", false, cl);
             Class.forName("com.tencent.wcdb.compat.SQLiteDatabase", false, cl);
-            say("微信对照: WCDB2 (core.Database + compat.SQLiteDatabase) 在");
+            say("环境检测: WCDB2 在");
         } catch (Throwable e) {
-            say("微信对照: 未检测到 WCDB2 (" + e + ")");
-        }
-        try {
-            File base = ctx.getFilesDir().getParentFile();
-            File mm = new File(base, "MicroMsg");
-            File[] ls = mm.listFiles();
-            say("微信对照: " + mm.getAbsolutePath() + " 下有 " + (ls == null ? -1 : ls.length) + " 项");
-        } catch (Throwable e) {
-            say("微信对照: 列 MicroMsg 失败 " + e);
+            say("环境检测: 未检测到 WCDB2 (" + e + ")");
         }
     }
 
@@ -337,10 +343,10 @@ public class Runner {
                     c.close();
                 }
             }
-            say("表数量: " + names.size() + " | message 行数: " + db.count("message")
-                    + " | VoiceTransText: " + (names.contains("VoiceTransText") ? db.count("VoiceTransText") : -1));
+            say("库表统计: 共 " + names.size() + " 张表 | message=" + db.count("message")
+                    + " | VoiceTransText=" + (names.contains("VoiceTransText") ? db.count("VoiceTransText") : 0));
         } catch (Throwable e) {
-            say("看表结构失败: " + e);
+            say("读取表统计失败: " + e);
         }
     }
 
@@ -352,10 +358,10 @@ public class Runner {
                 File d = f.getParentFile();
                 if (d != null) d.mkdirs();
                 FileOutputStream o = new FileOutputStream(f);
-                String def = "# days=0 导出全部；days=30 只导出最近30天\n"
-                        + "# interval_hours=6 打开微信时隔多久自动导一次\n"
-                        + "# asr_url= 可选在线语音转文字接口(留空则只用微信库里的 VoiceTransText)\n"
-                        + "# asr_key= 接口密钥(没有就留空)\n"
+                String def = "# days=0 自动导出全部时间；days=30 仅自动导出最近30天\n"
+                        + "# interval_hours=6 打开微信时自动导出的冷却间隔（小时）\n"
+                        + "# asr_url= 可选在线语音转文字接口（留空则只用微信自带的 VoiceTransText）\n"
+                        + "# asr_key= 接口密钥（没有就留空）\n"
                         + "days=0\ninterval_hours=6\n";
                 o.write(def.getBytes("UTF-8"));
                 o.close();
@@ -387,7 +393,7 @@ public class Runner {
         microMsgDir = new File(base, "MicroMsg");
         File[] ls = microMsgDir.listFiles();
         if (ls == null) {
-            say("读不了 MicroMsg 目录: " + microMsgDir.getAbsolutePath());
+            say("无法读取 MicroMsg 目录: " + microMsgDir.getAbsolutePath());
             return;
         }
         File best = null, bestDir = null;
@@ -652,11 +658,12 @@ public class Runner {
         return h.readAll();
     }
 
+    /** 仅写入日志与界面日志终端，不覆写界面主状态副标题 */
     private void say(String s) {
         log.append(s).append('\n');
         try {
             Status.logLine(s);
-            Status.detail(s);
+            Status.emit();
         } catch (Throwable ignored) {
         }
     }
