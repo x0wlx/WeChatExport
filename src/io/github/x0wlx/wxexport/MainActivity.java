@@ -9,10 +9,10 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -44,34 +44,45 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * 模块主界面（纯文字 + 语音转文字导出 · 按天自定义时间段 + 选人导出）
+ * 模块主界面 v2.5（高对比度清爽白绿卡片 UI · 按天时间段 + 选人导出）
  */
 public class MainActivity extends Activity {
 
     private static final String PREFS = "wxexport_status";
 
-    private static final int C_BG = Color.parseColor("#F4F6F8");
+    private static final int C_BG = Color.parseColor("#F2F7F4");
     private static final int C_CARD = Color.parseColor("#FFFFFF");
-    private static final int C_BORDER = Color.parseColor("#E5E9EF");
-    private static final int C_GREEN = Color.parseColor("#07C160");
-    private static final int C_GREEN_SOFT = Color.parseColor("#E8F8EF");
-    private static final int C_RED = Color.parseColor("#D93025");
-    private static final int C_RED_SOFT = Color.parseColor("#FDECEC");
-    private static final int C_TEXT = Color.parseColor("#1A1D21");
-    private static final int C_SUB = Color.parseColor("#6B7280");
-    private static final int C_BTN_SEC = Color.parseColor("#EEF2F6");
-    private static final int C_LOG_BG = Color.parseColor("#1D2228");
-    private static final int C_LOG_FG = Color.parseColor("#D8E1EB");
+    private static final int C_BORDER = Color.parseColor("#DCE7E0");
+    private static final int C_DIVIDER = Color.parseColor("#EDF2EF");
 
-    private TextView tvBadge, tvStage, tvDetail, tvScope, tvDateRange, tvPath, tvTime, tvLog;
+    private static final int C_GREEN = Color.parseColor("#07C160");
+    private static final int C_GREEN_DARK = Color.parseColor("#069E4E");
+    private static final int C_GREEN_SOFT = Color.parseColor("#E6F9EE");
+    private static final int C_GREEN_STROKE = Color.parseColor("#B2E8CA");
+
+    private static final int C_BLUE = Color.parseColor("#2563EB");
+    private static final int C_BLUE_SOFT = Color.parseColor("#EFF6FF");
+    private static final int C_BLUE_STROKE = Color.parseColor("#BFDBFE");
+
+    private static final int C_RED = Color.parseColor("#DC2626");
+    private static final int C_RED_SOFT = Color.parseColor("#FEF2F2");
+
+    private static final int C_TEXT = Color.parseColor("#111827");
+    private static final int C_BODY = Color.parseColor("#374151");
+    private static final int C_SUB = Color.parseColor("#6B7280");
+
+    private static final int C_LOG_BG = Color.parseColor("#161B22");
+    private static final int C_LOG_FG = Color.parseColor("#E6EDF3");
+
+    private TextView tvBadge, tvStage, tvDetail, tvScope, tvDateRange, tvSaveInfo, tvTime, tvLog;
     private TextView btnStartDate, btnEndDate;
     private ProgressBar progressBar;
     private BroadcastReceiver rx;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private long lastSeen = 0;
 
-    private String startDay = "";   // YYYY-MM-DD 或空（不限）
-    private String endDay = "";     // YYYY-MM-DD 或空（不限）
+    private String startDay = "";
+    private String endDay = "";
 
     private final List<ContactItem> contacts = new ArrayList<ContactItem>();
     private final Set<String> selectedTalkers = new LinkedHashSet<String>();
@@ -162,16 +173,19 @@ public class MainActivity extends Activity {
         ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(C_BG);
         sv.setFillViewport(true);
+        if (Build.VERSION.SDK_INT >= 29) {
+            sv.setForceDarkAllowed(false);
+        }
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(18), dp(16), dp(24));
+        root.setPadding(dp(16), dp(16), dp(16), dp(24));
 
-        // 顶部标题栏
+        // 顶部栏：标题 + 状态徽章 + 刷新按钮
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(4), dp(4), dp(4), dp(14));
+        header.setPadding(dp(2), dp(4), dp(2), dp(14));
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
@@ -185,9 +199,9 @@ public class MainActivity extends Activity {
         titleCol.addView(tvTitle);
 
         TextView tvSub = new TextView(this);
-        tvSub.setText("纯文字 + 语音转文字 · v2.4");
+        tvSub.setText("纯文字 + 语音转文字 · v2.5");
         tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tvSub.setTextColor(C_SUB);
+        tvSub.setTextColor(C_GREEN_DARK);
         tvSub.setPadding(0, dp(2), 0, 0);
         titleCol.addView(tvSub);
         header.addView(titleCol, tcLp);
@@ -195,83 +209,148 @@ public class MainActivity extends Activity {
         tvBadge = new TextView(this);
         tvBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tvBadge.setTypeface(Typeface.DEFAULT_BOLD);
-        tvBadge.setPadding(dp(12), dp(6), dp(12), dp(6));
-        header.addView(tvBadge);
+        tvBadge.setPadding(dp(10), dp(6), dp(10), dp(6));
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        badgeLp.rightMargin = dp(8);
+        header.addView(tvBadge, badgeLp);
+
+        TextView btnRefresh = makeOutlinePill("刷新", C_BLUE_SOFT, C_BLUE, C_BLUE_STROKE);
+        btnRefresh.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        btnRefresh.setPadding(dp(12), dp(6), dp(12), dp(6));
+        btnRefresh.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Status.pingWeChat(MainActivity.this);
+                Status.requestContacts(MainActivity.this);
+                Toast.makeText(MainActivity.this, "已发送刷新请求", Toast.LENGTH_SHORT).show();
+                render();
+            }
+        });
+        header.addView(btnRefresh);
 
         root.addView(header);
 
-        // 卡片 1：状态与进度
+        // 卡片 1：运行状态
         LinearLayout statusCard = makeCard();
+
+        LinearLayout stageRow = new LinearLayout(this);
+        stageRow.setOrientation(LinearLayout.HORIZONTAL);
+        stageRow.setGravity(Gravity.CENTER_VERTICAL);
+
         tvStage = new TextView(this);
         tvStage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         tvStage.setTypeface(Typeface.DEFAULT_BOLD);
         tvStage.setTextColor(C_TEXT);
-        statusCard.addView(tvStage);
+        stageRow.addView(tvStage, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        tvTime = new TextView(this);
+        tvTime.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tvTime.setTextColor(C_SUB);
+        stageRow.addView(tvTime);
+        statusCard.addView(stageRow);
 
         tvDetail = new TextView(this);
         tvDetail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tvDetail.setTextColor(C_SUB);
+        tvDetail.setTextColor(C_BODY);
         tvDetail.setPadding(0, dp(6), 0, dp(8));
         statusCard.addView(tvDetail);
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
+        progressBar.setProgressTintList(ColorStateList.valueOf(C_GREEN));
         progressBar.setVisibility(View.GONE);
         LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(6));
         pbLp.bottomMargin = dp(8);
         statusCard.addView(progressBar, pbLp);
 
-        tvPath = new TextView(this);
-        tvPath.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tvPath.setTextColor(C_SUB);
-        statusCard.addView(tvPath);
+        statusCard.addView(makeDivider());
 
-        tvTime = new TextView(this);
-        tvTime.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        tvTime.setTextColor(Color.parseColor("#9CA3AF"));
-        tvTime.setPadding(0, dp(4), 0, 0);
-        statusCard.addView(tvTime);
+        tvSaveInfo = new TextView(this);
+        tvSaveInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvSaveInfo.setTextColor(C_SUB);
+        tvSaveInfo.setPadding(0, dp(8), 0, 0);
+        statusCard.addView(tvSaveInfo);
 
         root.addView(statusCard, cardLp());
 
-        // 卡片 2：导出对象、自定义时间段与操作按钮
+        // 卡片 2：导出配置与操作
         LinearLayout actionCard = makeCard();
+
+        // 区块 A：导出对象（左右布局）
+        LinearLayout scopeRow = new LinearLayout(this);
+        scopeRow.setOrientation(LinearLayout.HORIZONTAL);
+        scopeRow.setGravity(Gravity.CENTER_VERTICAL);
+        scopeRow.setPadding(0, 0, 0, dp(12));
+
+        LinearLayout scopeLeft = new LinearLayout(this);
+        scopeLeft.setOrientation(LinearLayout.VERTICAL);
 
         TextView lblScope = new TextView(this);
         lblScope.setText("导出对象");
         lblScope.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         lblScope.setTextColor(C_SUB);
-        actionCard.addView(lblScope);
+        scopeLeft.addView(lblScope);
 
         tvScope = new TextView(this);
         tvScope.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         tvScope.setTypeface(Typeface.DEFAULT_BOLD);
         tvScope.setTextColor(C_TEXT);
-        tvScope.setPadding(0, dp(4), 0, dp(12));
-        actionCard.addView(tvScope);
+        tvScope.setPadding(0, dp(3), dp(8), 0);
+        scopeLeft.addView(tvScope);
+        scopeRow.addView(scopeLeft, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        // 自定义时间段（按天，调用系统 DatePickerDialog）
+        TextView btnPick = makeOutlinePill("选择联系人", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_STROKE);
+        btnPick.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btnPick.setPadding(dp(14), dp(8), dp(14), dp(8));
+        btnPick.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (contacts.isEmpty()) {
+                    if (!isWeChatLive()) {
+                        Status.pingWeChat(MainActivity.this);
+                        Toast.makeText(MainActivity.this, "未检测到微信运行，请先打开微信后再试", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Status.requestContacts(MainActivity.this);
+                        Toast.makeText(MainActivity.this, "正在向微信拉取联系人列表，请稍候再点…", Toast.LENGTH_SHORT).show();
+                    }
+                } else {
+                    showContactPicker();
+                }
+            }
+        });
+        scopeRow.addView(btnPick);
+        actionCard.addView(scopeRow);
+
+        actionCard.addView(makeDivider());
+
+        // 区块 B：时间范围（按天）
+        LinearLayout dateHeader = new LinearLayout(this);
+        dateHeader.setOrientation(LinearLayout.HORIZONTAL);
+        dateHeader.setGravity(Gravity.CENTER_VERTICAL);
+        dateHeader.setPadding(0, dp(12), 0, dp(10));
+
         TextView lblDate = new TextView(this);
-        lblDate.setText("导出时间段（按天）");
+        lblDate.setText("时间范围（按天）");
         lblDate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         lblDate.setTextColor(C_SUB);
-        actionCard.addView(lblDate);
+        dateHeader.addView(lblDate, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         tvDateRange = new TextView(this);
-        tvDateRange.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tvDateRange.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         tvDateRange.setTypeface(Typeface.DEFAULT_BOLD);
-        tvDateRange.setTextColor(C_TEXT);
-        tvDateRange.setPadding(0, dp(4), 0, dp(8));
-        actionCard.addView(tvDateRange);
+        tvDateRange.setTextColor(C_GREEN_DARK);
+        dateHeader.addView(tvDateRange);
+        actionCard.addView(dateHeader);
 
         LinearLayout dateRow = new LinearLayout(this);
         dateRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams dateRowLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        dateRowLp.bottomMargin = dp(14);
+        dateRowLp.bottomMargin = dp(16);
 
-        btnStartDate = makePillButton("开始日期", C_BTN_SEC, C_TEXT);
+        btnStartDate = makeOutlinePill("开始日期", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_STROKE);
         btnStartDate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         btnStartDate.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -279,11 +358,11 @@ public class MainActivity extends Activity {
                 openDatePicker(true);
             }
         });
-        LinearLayout.LayoutParams d1Lp = new LinearLayout.LayoutParams(0, dp(38), 1.15f);
+        LinearLayout.LayoutParams d1Lp = new LinearLayout.LayoutParams(0, dp(40), 1.15f);
         d1Lp.rightMargin = dp(8);
         dateRow.addView(btnStartDate, d1Lp);
 
-        btnEndDate = makePillButton("结束日期", C_BTN_SEC, C_TEXT);
+        btnEndDate = makeOutlinePill("结束日期", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_STROKE);
         btnEndDate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         btnEndDate.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -291,11 +370,11 @@ public class MainActivity extends Activity {
                 openDatePicker(false);
             }
         });
-        LinearLayout.LayoutParams d2Lp = new LinearLayout.LayoutParams(0, dp(38), 1.15f);
+        LinearLayout.LayoutParams d2Lp = new LinearLayout.LayoutParams(0, dp(40), 1.15f);
         d2Lp.rightMargin = dp(8);
         dateRow.addView(btnEndDate, d2Lp);
 
-        TextView btnResetDate = makePillButton("全部", C_BTN_SEC, C_SUB);
+        TextView btnResetDate = makeOutlinePill("重置", C_RED_SOFT, C_RED, Color.parseColor("#FECACA"));
         btnResetDate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         btnResetDate.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -307,13 +386,14 @@ public class MainActivity extends Activity {
                 Toast.makeText(MainActivity.this, "已重置为导出全部时间", Toast.LENGTH_SHORT).show();
             }
         });
-        LinearLayout.LayoutParams d3Lp = new LinearLayout.LayoutParams(0, dp(38), 0.7f);
+        LinearLayout.LayoutParams d3Lp = new LinearLayout.LayoutParams(0, dp(40), 0.7f);
         dateRow.addView(btnResetDate, d3Lp);
-
         actionCard.addView(dateRow, dateRowLp);
 
-        // 主操作按钮：立即导出
-        TextView btnExport = makePillButton("立即导出", C_GREEN, Color.WHITE);
+        // 主按钮：立即导出（鲜明微信绿）
+        TextView btnExport = makeSolidPill("立即导出", C_GREEN, Color.WHITE);
+        btnExport.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btnExport.setElevation(dp(2));
         btnExport.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -331,67 +411,15 @@ public class MainActivity extends Activity {
                 Toast.makeText(MainActivity.this, "已发送导出指令（" + scopeTip + " · " + rangeTip + "）", Toast.LENGTH_SHORT).show();
             }
         });
-        LinearLayout.LayoutParams mainBtnLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
-        mainBtnLp.bottomMargin = dp(10);
-        actionCard.addView(btnExport, mainBtnLp);
+        actionCard.addView(btnExport, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
 
-        // 次级按钮排：选择联系人 / 打开目录 / 刷新
-        LinearLayout subRow = new LinearLayout(this);
-        subRow.setOrientation(LinearLayout.HORIZONTAL);
-
-        TextView btnPick = makePillButton("选择联系人", C_BTN_SEC, C_TEXT);
-        btnPick.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (contacts.isEmpty()) {
-                    if (!isWeChatLive()) {
-                        Status.pingWeChat(MainActivity.this);
-                        Toast.makeText(MainActivity.this, "未检测到微信运行，请先打开微信后再试", Toast.LENGTH_SHORT).show();
-                    } else {
-                        Status.requestContacts(MainActivity.this);
-                        Toast.makeText(MainActivity.this, "正在向微信拉取联系人列表，请稍候再点…", Toast.LENGTH_SHORT).show();
-                    }
-                } else {
-                    showContactPicker();
-                }
-            }
-        });
-        LinearLayout.LayoutParams b1Lp = new LinearLayout.LayoutParams(0, dp(42), 1.2f);
-        b1Lp.rightMargin = dp(8);
-        subRow.addView(btnPick, b1Lp);
-
-        TextView btnOpen = makePillButton("打开目录", C_BTN_SEC, C_TEXT);
-        btnOpen.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openExportDir();
-            }
-        });
-        LinearLayout.LayoutParams b2Lp = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        b2Lp.rightMargin = dp(8);
-        subRow.addView(btnOpen, b2Lp);
-
-        TextView btnRefresh = makePillButton("刷新", C_BTN_SEC, C_TEXT);
-        btnRefresh.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                Status.pingWeChat(MainActivity.this);
-                Status.requestContacts(MainActivity.this);
-                Toast.makeText(MainActivity.this, "已发送刷新请求", Toast.LENGTH_SHORT).show();
-                render();
-            }
-        });
-        LinearLayout.LayoutParams b3Lp = new LinearLayout.LayoutParams(0, dp(42), 0.8f);
-        subRow.addView(btnRefresh, b3Lp);
-
-        actionCard.addView(subRow);
         root.addView(actionCard, cardLp());
 
         // 卡片 3：运行日志终端
         LinearLayout logCard = makeCard();
         TextView logHeader = new TextView(this);
-        logHeader.setText("实时运行日志");
+        logHeader.setText("运行日志");
         logHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         logHeader.setTypeface(Typeface.DEFAULT_BOLD);
         logHeader.setTextColor(C_TEXT);
@@ -416,7 +444,6 @@ public class MainActivity extends Activity {
         return sv;
     }
 
-    /** 调用 Android 原生 DatePickerDialog 按天选择开始/结束日期 */
     private void openDatePicker(final boolean isStart) {
         Calendar cal = Calendar.getInstance();
         String curVal = isStart ? startDay : endDay;
@@ -487,13 +514,22 @@ public class MainActivity extends Activity {
     private LinearLayout makeCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setElevation(dp(1));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(C_CARD);
         bg.setCornerRadius(dp(16));
         bg.setStroke(dp(1), C_BORDER);
         card.setBackground(bg);
         return card;
+    }
+
+    private View makeDivider() {
+        View v = new View(this);
+        v.setBackgroundColor(C_DIVIDER);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+        return v;
     }
 
     private LinearLayout.LayoutParams cardLp() {
@@ -503,11 +539,10 @@ public class MainActivity extends Activity {
         return lp;
     }
 
-    private TextView makePillButton(String text, int bgColor, int fgColor) {
+    private TextView makeSolidPill(String text, int bgColor, int fgColor) {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(fgColor);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
         tv.setClickable(true);
@@ -515,6 +550,22 @@ public class MainActivity extends Activity {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
         bg.setCornerRadius(dp(12));
+        tv.setBackground(bg);
+        return tv;
+    }
+
+    private TextView makeOutlinePill(String text, int bgColor, int fgColor, int strokeColor) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(fgColor);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setClickable(true);
+        tv.setFocusable(true);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(bgColor);
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), strokeColor);
         tv.setBackground(bg);
         return tv;
     }
@@ -529,6 +580,8 @@ public class MainActivity extends Activity {
         final EditText etSearch = new EditText(this);
         etSearch.setHint("搜索备注 / 昵称 / wxid…");
         etSearch.setSingleLine(true);
+        etSearch.setTextColor(C_TEXT);
+        etSearch.setHintTextColor(C_SUB);
         etSearch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         etSearch.setPadding(dp(12), dp(10), dp(12), dp(10));
         GradientDrawable searchBg = new GradientDrawable();
@@ -542,12 +595,14 @@ public class MainActivity extends Activity {
         ops.setOrientation(LinearLayout.HORIZONTAL);
         ops.setPadding(0, dp(10), 0, dp(8));
 
-        TextView bAll = makePillButton("全选当前", C_BTN_SEC, C_TEXT);
+        TextView bAll = makeOutlinePill("全选当前", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_STROKE);
+        bAll.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         LinearLayout.LayoutParams o1 = new LinearLayout.LayoutParams(0, dp(36), 1f);
         o1.rightMargin = dp(8);
         ops.addView(bAll, o1);
 
-        TextView bClear = makePillButton("清空(导出全部)", C_BTN_SEC, C_TEXT);
+        TextView bClear = makeOutlinePill("清空(导出全部)", C_RED_SOFT, C_RED, Color.parseColor("#FECACA"));
+        bClear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         LinearLayout.LayoutParams o2 = new LinearLayout.LayoutParams(0, dp(36), 1f);
         ops.addView(bClear, o2);
         box.addView(ops);
@@ -581,6 +636,7 @@ public class MainActivity extends Activity {
                     cb.setText(item.name + "  (" + item.count + " 条)");
                     cb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
                     cb.setTextColor(C_TEXT);
+                    cb.setButtonTintList(ColorStateList.valueOf(C_GREEN));
                     cb.setPadding(dp(4), dp(8), dp(4), dp(8));
                     cb.setChecked(tempSel.contains(item.talker));
                     cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -734,18 +790,20 @@ public class MainActivity extends Activity {
         GradientDrawable badgeBg = new GradientDrawable();
         badgeBg.setCornerRadius(dp(99));
         if (live) {
-            tvBadge.setText("● 已挂载微信");
-            tvBadge.setTextColor(C_GREEN);
+            tvBadge.setText("● 已挂载");
+            tvBadge.setTextColor(C_GREEN_DARK);
             badgeBg.setColor(C_GREEN_SOFT);
+            badgeBg.setStroke(dp(1), C_GREEN_STROKE);
         } else {
             tvBadge.setText("● 未检测到");
             tvBadge.setTextColor(C_RED);
             badgeBg.setColor(C_RED_SOFT);
+            badgeBg.setStroke(dp(1), Color.parseColor("#FECACA"));
         }
         tvBadge.setBackground(badgeBg);
 
         if (selectedTalkers.isEmpty()) {
-            tvScope.setText("全部会话" + (contacts.isEmpty() ? "（打开微信后自动加载）" : " · 共 " + contacts.size() + " 个"));
+            tvScope.setText("全部会话" + (contacts.isEmpty() ? "" : "（共 " + contacts.size() + " 个）"));
         } else {
             StringBuilder sb = new StringBuilder();
             int n = 0;
@@ -753,13 +811,12 @@ public class MainActivity extends Activity {
                 if (n > 0) sb.append("、");
                 sb.append(lookupContactName(t));
                 n++;
-                if (n >= 3) break;
+                if (n >= 2) break;
             }
-            if (selectedTalkers.size() > 3) sb.append(" 等");
-            tvScope.setText("已选 " + selectedTalkers.size() + " 个（" + sb + "）");
+            if (selectedTalkers.size() > 2) sb.append(" 等");
+            tvScope.setText("已选 " + selectedTalkers.size() + " 个 · " + sb);
         }
 
-        // 渲染时间范围与日期按钮文字
         long sMs = dayToStartMs(startDay);
         long eMs = dayToEndMs(endDay);
         tvDateRange.setText(Exporter.formatRangeLabel(sMs, eMs));
@@ -773,12 +830,12 @@ public class MainActivity extends Activity {
 
         if (stage.length() == 0) {
             tvStage.setText("等待微信启动");
-            tvDetail.setText("请在 LSPosed 启用模块并勾选微信，强停重开微信后即可自动连接。");
+            tvDetail.setText("请在 LSPosed 启用模块并勾选微信，强停重开微信后自动连接。");
             progressBar.setVisibility(View.GONE);
         } else {
             String s = stage;
             if (total > 0 && "导出中".equals(stage)) {
-                s += "  (" + cur + " / " + total + ")";
+                s += "  (" + cur + "/" + total + ")";
                 progressBar.setVisibility(View.VISIBLE);
                 progressBar.setProgress(Math.min(100, cur * 100 / Math.max(1, total)));
             } else {
@@ -788,36 +845,23 @@ public class MainActivity extends Activity {
             tvDetail.setText(detail);
         }
 
+        // 单一保存位置显示（消除目录与文件名的重复显示）
         String path = sp.getString("path", "");
         String zip = sp.getString("zip", "");
-        String shownPath = path.length() > 0 ? path : ("内部存储/Documents/" + Out.DIR_NAME + "/");
+        String baseDir = path.length() > 0 ? path : ("内部存储/Documents/" + Out.DIR_NAME + "/");
         if (zip.length() == 0) {
-            tvPath.setText("目录：" + shownPath);
+            tvSaveInfo.setText("保存目录：" + baseDir);
         } else {
-            tvPath.setText("目录：" + shownPath + "\n文件：" + zip);
+            tvSaveInfo.setText("最新文件：" + baseDir + zip);
         }
 
         String logText = sp.getString("log", "");
         tvLog.setText(logText.length() == 0 ? "暂无日志，打开微信后将实时显示。" : logText.trim());
 
         if (ts > 0) {
-            tvTime.setText("更新于 " + new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date(ts)));
+            tvTime.setText(new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date(ts)));
         } else {
             tvTime.setText("");
-        }
-    }
-
-    private void openExportDir() {
-        String savedPath = getSharedPreferences(PREFS, MODE_PRIVATE).getString("path", Out.displayPath());
-        try {
-            Uri uri = Uri.parse("content://com.android.externalstorage.documents/document/"
-                    + Uri.encode("primary:Documents/" + Out.DIR_NAME));
-            Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(uri, "vnd.android.document/directory");
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            startActivity(i);
-        } catch (Throwable e) {
-            Toast.makeText(this, "请到文件管理查看：" + savedPath, Toast.LENGTH_LONG).show();
         }
     }
 }

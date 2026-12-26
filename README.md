@@ -29,7 +29,7 @@
 > 若系统限制写入 `Documents`，模块会自动依次回退至 `内部存储/Download/微信导出/` 或 `Android/data/com.tencent.mm/files/微信导出/`，并在界面上显示实际路径。
 
 ## LSPosed 安装步骤
-1. 在 Releases 页面下载并安装 `WeChatExport-v2.4.apk`；
+1. 在 Releases 页面下载并安装 `WeChatExport-v2.5.apk`；
 2. 打开 **LSPosed** → **模块** → 找到 **「微信记录导出」** 并启用，确认作用域中已勾选 **「微信」**；
 3. 进入系统设置对微信执行 **强行停止**，然后重新打开微信；
 4. 打开桌面上的 **「微信记录导出」**，顶部显示 `● 已挂载微信` 后即可选人或点击 **「立即导出」**。
@@ -41,7 +41,7 @@
 export ANDROID_SDK_ROOT=/path/to/android-sdk
 bash build.sh
 ```
-编译产物位于 `build/WeChatExport-v2.4.apk`。
+编译产物位于 `build/WeChatExport-v2.5.apk`。
 
 ## 免责声明
 本项目仅供个人备份自有聊天记录及 Android / Xposed 技术学习研究使用。请严格遵守当地法律法规与相关平台用户协议，**严禁**用于任何未经授权的数据窃取、隐私侵犯或商业用途；因使用本项目产生的任何后果均由使用者自行承担。
