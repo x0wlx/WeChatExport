@@ -46,6 +46,7 @@ public class Runner {
     private final boolean force;
     private final long customStartMs;
     private final long customEndMs;
+    private final boolean wantImages;
     private final List<String> filterTalkers;
 
     private File dataDir, microMsgDir, userDir, dbFile;
@@ -53,16 +54,17 @@ public class Runner {
     private String logHead = "";
 
     public Runner(Context c, ClassLoader cl) {
-        this(c, cl, false, 0L, 0L, null);
+        this(c, cl, false, 0L, 0L, false, null);
     }
 
     public Runner(Context c, ClassLoader cl, boolean force,
-                  long startMs, long endMs, List<String> filterTalkers) {
+                  long startMs, long endMs, boolean wantImages, List<String> filterTalkers) {
         this.ctx = c;
         this.cl = cl;
         this.force = force;
         this.customStartMs = startMs;
         this.customEndMs = endMs;
+        this.wantImages = wantImages;
         this.filterTalkers = filterTalkers;
     }
 
@@ -114,7 +116,7 @@ public class Runner {
             Status.resetProgress();
             logHead = "==== " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())
                     + " " + Build.MANUFACTURER + " " + Build.MODEL + " Android " + Build.VERSION.RELEASE
-                    + (force ? " [手动触发]" : " [自动启动]") + "\n";
+                    + " v" + Status.MODULE_VER + (force ? " [手动导出]" : " [启动同步]") + "\n";
             say("模块已启动（" + FallbackHook.summary() + "）");
             Status.stage("连接中", "正在检查微信环境并接入数据库…");
             diag();
@@ -181,32 +183,27 @@ public class Runner {
             } catch (Throwable ignored) {
             }
 
-            // 自动启动冷却期内：仅同步联系人、跳过自动导出，不弹误导性“开始导出”提示
-            if (!force && !trigger.exists() && lastOk.exists() && intervalH > 0) {
-                long age = System.currentTimeMillis() - lastOk.lastModified();
-                if (age < intervalH * 3600000L) {
-                    String msg = "已同步联系人（距上次自动导出不足 " + intervalH + " 小时，已跳过；随时可点「立即导出」）";
-                    say(msg);
-                    Status.outPath(Out.displayPath());
-                    Status.stage("已就绪", msg);
-                    flushLog();
-                    return;
-                }
+            // 微信启动时仅连接数据库并同步联系人，不再自动导出；全部由界面手动触发
+            if (!force) {
+                String msg = "已连接微信并同步联系人，随时可在模块界面点「开始导出」";
+                say(msg);
+                Status.outPath(Out.displayPath());
+                Status.stage("已就绪", msg);
+                flushLog();
+                return;
             }
 
             long startMs = customStartMs;
             long endMs = customEndMs;
-            if (!force && startMs <= 0 && endMs <= 0 && cfgDays > 0) {
-                startMs = System.currentTimeMillis() - cfgDays * 86400000L;
-            }
 
             flushLog();
             stateLog(db);
             String rangeDesc = Exporter.formatRangeLabel(startMs, endMs);
-            toast("微信记录导出：开始（" + rangeDesc + "）");
-            Status.stage("导出中", "正在读取会话（" + rangeDesc + "）…");
+            String modeDesc = wantImages ? "文字+语音转文字+图片" : "纯文字+语音转文字";
+            toast("微信记录导出：开始（" + modeDesc + " · " + rangeDesc + "）");
+            Status.stage("导出中", "正在读取会话（" + modeDesc + " · " + rangeDesc + "）…");
 
-            Exporter ex = new Exporter(ctx, db, userDir, log, startMs, endMs,
+            Exporter ex = new Exporter(ctx, cl, db, userDir, log, startMs, endMs, wantImages,
                     new Asr(cfg.get("asr_url"), cfg.get("asr_key")),
                     filterTalkers,
                     new Runnable() {
@@ -233,7 +230,8 @@ public class Runner {
                 say("导出完成: " + (loc.length() > 0 ? loc : (Out.displayPath() + zip.getName())));
                 Status.zipPath(zip.getName());
                 Status.outPath(Out.displayPath());
-                Status.stage("导出完成", "共 " + ex.getChatTotal() + " 个会话，" + ex.getMsgTotal() + " 条消息（" + rangeDesc + "）");
+                String imgNote = wantImages ? ("，图片 " + ex.getImgExported() + " 张") : "";
+                Status.stage("导出完成", "共 " + ex.getChatTotal() + " 个会话，" + ex.getMsgTotal() + " 条消息" + imgNote + "（" + rangeDesc + "）");
                 toast("导出完成：" + zip.getName());
             } else {
                 say("导出失败：未生成压缩包");
@@ -358,11 +356,8 @@ public class Runner {
                 File d = f.getParentFile();
                 if (d != null) d.mkdirs();
                 FileOutputStream o = new FileOutputStream(f);
-                String def = "# days=0 自动导出全部时间；days=30 仅自动导出最近30天\n"
-                        + "# interval_hours=6 打开微信时自动导出的冷却间隔（小时）\n"
-                        + "# asr_url= 可选在线语音转文字接口（留空则只用微信自带的 VoiceTransText）\n"
-                        + "# asr_key= 接口密钥（没有就留空）\n"
-                        + "days=0\ninterval_hours=6\n";
+                String def = "# asr_url= 可选在线语音转文字接口（留空则只用微信自带的 VoiceTransText）\n"
+                        + "# asr_key= 接口密钥（没有就留空）\n";
                 o.write(def.getBytes("UTF-8"));
                 o.close();
             }

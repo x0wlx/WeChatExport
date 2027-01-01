@@ -9,19 +9,26 @@ BT="$SDK/build-tools/35.0.0"
 ANDROID_JAR="$SDK/platforms/android-35/android.jar"
 LIBJAR="$PWD/libs/libxposed-api-102.jar"
 OUT=build
-VER=2.5
+VER=2.8.2
 KS_PATH="${WXEXPORT_KS:-/tmp/build/ks/zaka.jks}"
 rm -rf "$OUT"
-mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/meta/META-INF/xposed"
+mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/meta/META-INF/xposed"
 
-echo "[1/7] 编译模块（compileOnly 依赖 libxposed API 102）"
-javac -J-Xmx256m -nowarn -encoding UTF-8 -source 11 -target 11 -classpath "$ANDROID_JAR:$LIBJAR" -d "$OUT/classes" $(find src -name '*.java')
-
-echo "[2/7] aapt2 编译资源（图标与绘制资源）"
+echo "[1/7] aapt2 编译资源（图标、颜色与主题资源）"
 "$BT/aapt2" compile --dir res -o "$OUT/res.zip"
 
-echo "[3/7] aapt2 链接清单与资源"
-"$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" --manifest AndroidManifest.xml "$OUT/res.zip"
+echo "[2/7] aapt2 链接清单与资源（生成 R.java）"
+"$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" --manifest AndroidManifest.xml --java "$OUT/gen" "$OUT/res.zip"
+
+echo "[3/7] 编译模块（compileOnly 依赖 libxposed API 102）"
+# 将离线阅读器编入模块，导出时无需访问 APK 资源或额外的 JS 文件。
+{
+  echo 'package io.github.x0wlx.wxexport;'
+  echo 'final class ChatScript { static final String SOURCE ='
+  sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/\\n" +/' web/chat.js
+  echo '""; }'
+} > "$OUT/gen/ChatScript.java"
+javac -J-Xmx256m -nowarn -encoding UTF-8 -source 11 -target 11 -classpath "$ANDROID_JAR:$LIBJAR" -d "$OUT/classes" $(find src "$OUT/gen" -name '*.java')
 
 echo "[4/7] d8 生成 dex"
 java -Xmx256m -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --min-api 26 --lib "$ANDROID_JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')

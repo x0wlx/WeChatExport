@@ -2,6 +2,12 @@ package io.github.x0wlx.wxexport;
 
 import android.content.Context;
 
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
+import org.xml.sax.helpers.DefaultHandler;
+
 import java.io.BufferedOutputStream;
 import java.io.BufferedWriter;
 import java.io.File;
@@ -9,6 +15,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStreamWriter;
+import java.io.StringReader;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -23,17 +30,40 @@ import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.ParserConfigurationException;
+
 /**
- * 微信 8.0.81 纯文字 + 语音转文字全量导出器：
- *   - 支持按天精度自定义起止时间段 [startMs, endMs]（0 表示不限）；
- *   - 支持按选定联系人/群聊过滤导出（filterTalkers 为空时导出全部会话）；
- *   - 分页流式查询（每次 2000 条，避开大 BLOB），同时提取 VoiceTransText 与 message.transContent。
+ * 微信 8.0.81 纯文字 + 语音转文字全量导出器（Phase 1 重构版）：
+ *   1. P0 修复：语音转文字严格仅收集本次导出范围（选定人 + 时间段）内命中的记录，绝不泄漏其他人的转写；
+ *   2. 方案 A 自适应目录结构：
+ *      - 单人导出：ZIP 根目录直接放 张三.html / 张三.txt / 张三.json（及有转写时的 语音转文字.txt），零冗余 index；
+ *      - 多人导出：ZIP 根目录放交互式 总目录.html（带搜索与统计）+ 语音转文字汇总.txt，每人独立一个中文文件夹；
+ *   3. HTML 富卡片渲染：支持红包、转账、引用回复、文件、链接/公众号/小程序、名片、位置、语音声波条、通话、系统提示与日期分隔线。
  */
 public class Exporter {
 
     private static final int PAGE_SIZE = 2000;
+    private static final String EMPTY_BODY = "[不支持的消息类型]";
+    private static final Pattern XML_ENTITY = Pattern.compile(
+            "&(lt|gt|quot|apos|amp|#[xX][0-9a-fA-F]+|#[0-9]+);");
+    private static final Pattern MESSAGE_XML = Pattern.compile(
+            "^[\\s\\uFEFF]*<(?:\\?xml|msg|appmsg|sysmsg)\\b");
+    private static final Pattern INVISIBLE_BODY = Pattern.compile("[\\p{Z}\\p{Cc}\\p{Cf}\\uFE0E\\uFE0F]*");
+    private static final String UNKNOWN_QUOTE = "[引用消息]";
+    private static final Pattern QUOTE_START = Pattern.compile("<refermsg(?=[\\s/>])");
+    private static final Pattern INNER_XML_DECL = Pattern.compile("(<content\\b[^>]*>\\s*)<\\?xml\\s[^?]*\\?>");
+    private static final Pattern QUOTE_MARKUP = Pattern.compile(
+            "<(?:[!?]|/?[\\p{L}_:][\\p{L}\\p{N}_.:-]*(?:\\s[^<>]*)?/?>)"
+                    + "|&(?:amp;)*(?:lt|#0*60|#[xX]0*3[cC]);[!?/\\p{L}_:]");
+    private static final Pattern VOICE_METADATA = Pattern.compile("(?i)\\bwxid[^\\s:<>]*\\s*:\\s*[^\\s:<>]*\\s*:");
+    private static final Pattern QUOTE_VOICE = Pattern.compile(
+            "[^:\\s<>]+\\s*:\\s*([0-9]+)\\s*:\\s*[^:\\s<>]+");
+    private DocumentBuilder quoteParser;
 
     private final Context ctx;
+    private final ClassLoader cl;
     private final Db db;
     private final File userDir;
     private final StringBuilder log;
@@ -43,29 +73,35 @@ public class Exporter {
     private ZipOutputStream zos;
     private final Set<String> usedSafeNames = new HashSet<String>();
     private final Map<String, String> displayName = new HashMap<String, String>();
-    private final Map<String, String> voiceText = new HashMap<String, String>();
+    private final Map<String, String> voiceTextIndex = new HashMap<String, String>();
     private final Map<String, Integer> voiceLenMs = new HashMap<String, Integer>();
 
-    private int msgTotal = 0, voiceTotal = 0, voiceTextHit = 0, chatTotal = 0;
+    /** 严格仅记录本次导出范围内命中的语音转文字，杜绝越界泄漏 */
+    private final List<String> exportedVoices = new ArrayList<String>();
+
+    private int msgTotal = 0, voiceTotal = 0, voiceTextHit = 0, chatTotal = 0, imgExported = 0;
     private boolean emptyResult = false;
     private String publishedLocation = "";
 
     private final long startMs;
     private final long endMs;
+    private final boolean wantImages;
+    private ImgHelper imgHelper;
     private final Set<String> selectedTalkers;
     private final Asr asr;
-    private final Map<String, String> asrText = new HashMap<String, String>();
     private final Map<String, File> resolveCache = new HashMap<String, File>();
 
-    public Exporter(Context ctx, Db db, File userDir, StringBuilder log,
-                    long startMs, long endMs, Asr asr,
+    public Exporter(Context ctx, ClassLoader cl, Db db, File userDir, StringBuilder log,
+                    long startMs, long endMs, boolean wantImages, Asr asr,
                     List<String> filterTalkers, Runnable flushLogCb) {
         this.ctx = ctx;
+        this.cl = cl;
         this.db = db;
         this.userDir = userDir;
         this.log = log;
         this.startMs = startMs > 0 ? startMs : 0L;
         this.endMs = endMs > 0 ? endMs : 0L;
+        this.wantImages = wantImages;
         this.asr = asr;
         this.flushLogCb = flushLogCb;
         if (filterTalkers != null && !filterTalkers.isEmpty()) {
@@ -73,6 +109,10 @@ public class Exporter {
         } else {
             this.selectedTalkers = null;
         }
+    }
+
+    public int getImgExported() {
+        return imgExported;
     }
 
     public boolean isEmptyResult() {
@@ -175,6 +215,20 @@ public class Exporter {
         return talker == null ? "未知" : talker;
     }
 
+    private static class ChatSummary {
+        final String name;
+        final String folder;
+        final int count;
+        final String lastTime;
+
+        ChatSummary(String name, String folder, int count, String lastTime) {
+            this.name = name;
+            this.folder = folder;
+            this.count = count;
+            this.lastTime = lastTime;
+        }
+    }
+
     public File exportAll() throws Exception {
         String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
         File root = Runner.rootDir(ctx);
@@ -183,54 +237,67 @@ public class Exporter {
             workDir = new File(root, "run");
             workDir.mkdirs();
         }
-        String scopeTag = selectedTalkers == null ? "全部" : ("选定" + selectedTalkers.size() + "人");
-        String rangeLabel = formatRangeLabel(startMs, endMs);
-        File zipFile = new File(root, "微信记录_纯文字_" + scopeTag + rangeFileTag() + "_" + ts + ".zip");
 
         displayName.putAll(loadContactsMap(db));
-        harvestVoiceText();
+        harvestVoiceTextIndex();
         loadVoiceLengths();
+        if (wantImages) {
+            imgHelper = new ImgHelper(ctx, cl, userDir);
+            imgHelper.loadIndex(db);
+            say("图片模块就绪: ImgInfo2 索引 " + imgHelper.totalIndexRows + " 条 | 目录数 "
+                    + imgHelper.getRootCount() + " (" + imgHelper.describeRoots() + ")");
+        }
 
         boolean hasTransCol = hasColumn("message", "transContent");
         boolean hasImgCol = hasColumn("message", "imgPath");
         boolean hasSvrCol = hasColumn("message", "msgSvrId");
-        say("导出配置: 纯文字+语音转文字 | 对象: " + scopeTag + " | 时间: " + rangeLabel
-                + " | 联系人: " + displayName.size() + " | 语音转文字索引: " + voiceText.size());
 
         List<String> talkers = listTalkers();
-        say("符合条件的会话数: " + talkers.size());
+        String rangeLabel = formatRangeLabel(startMs, endMs);
+        boolean singleMode = (talkers.size() == 1);
+        String scopeTag;
+        if (singleMode) {
+            scopeTag = safeName(nameOf(talkers.get(0)));
+            if (scopeTag.length() > 24) scopeTag = scopeTag.substring(0, 24);
+        } else {
+            scopeTag = selectedTalkers == null ? "全部" : ("选定" + selectedTalkers.size() + "人");
+        }
+
+        say("导出配置: " + (wantImages ? "文字+语音转文字+图片" : "纯文字+语音转文字")
+                + " | 对象: " + scopeTag + " | 时间: " + rangeLabel
+                + " | 待导出会话: " + talkers.size());
+
         if (talkers.isEmpty()) {
             emptyResult = true;
             cleanDir(workDir);
             return null;
         }
 
+        File zipFile = new File(root, "微信记录_" + scopeTag + rangeFileTag() + "_" + ts + ".zip");
+        List<ChatSummary> summaries = new ArrayList<ChatSummary>();
+
         zos = new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(zipFile)));
         try {
-            StringBuilder index = new StringBuilder();
-            index.append(head("微信聊天记录（" + scopeTag + " · " + rangeLabel + "）"));
-            index.append("<div class='list'>");
-
             int done = 0;
             for (String talker : talkers) {
                 String name = nameOf(talker);
-                String safe = uniqueSafeName(name, talker);
+                String safe = uniqueCleanName(name);
                 try {
-                    int count = exportChat(talker, name, safe, hasImgCol, hasSvrCol, hasTransCol);
+                    String[] lastTimeHolder = new String[]{""};
+                    int count = exportChat(talker, name, safe, singleMode, hasImgCol, hasSvrCol, hasTransCol, lastTimeHolder);
                     if (count > 0) {
                         chatTotal++;
-                        index.append("<div class='item'><a href='").append(esc(safe))
-                                .append(".html'>").append(esc(name))
-                                .append("</a> <span class='cnt'>(").append(count).append(" 条)</span></div>");
+                        summaries.add(new ChatSummary(name, safe, count, lastTimeHolder[0]));
                     }
                 } catch (Throwable e) {
-                    say("导出会话失败 " + talker + " : " + e);
+                    say("导出会话失败 " + name + " : " + e);
                 }
                 done++;
                 try {
+                    String imgStat = wantImages ? ("，图片 " + imgExported) : "";
                     Status.progress(done, talkers.size(),
                             "正在导出 " + done + "/" + talkers.size() + "：" + name
-                                    + "（消息 " + msgTotal + "，语音转文字 " + voiceTextHit + "/" + voiceTotal + "）");
+                                    + "（消息 " + msgTotal + "，语音转文字 " + voiceTextHit + "/" + voiceTotal + imgStat + "）");
                 } catch (Throwable ignored) {
                 }
                 if (done % 20 == 0 && flushLogCb != null) {
@@ -240,14 +307,27 @@ public class Exporter {
                     }
                 }
             }
-            index.append("</div><p class='sum'>时间范围：").append(esc(rangeLabel))
-                    .append(" · 共 ").append(chatTotal).append(" 个会话，")
-                    .append(msgTotal).append(" 条消息，")
-                    .append(voiceTotal).append(" 条语音（其中 ").append(voiceTextHit).append(" 条含转文字）")
-                    .append("</p></body></html>");
-            putEntry("微信记录/index.html", index.toString().getBytes("UTF-8"));
-            putEntry("微信记录/语音转文字.txt", voiceTextDump().getBytes("UTF-8"));
-            say("统计: 会话 " + chatTotal + " | 消息 " + msgTotal + " | 语音 " + voiceTotal + " (含转文字 " + voiceTextHit + ")");
+
+            // 方案 A：仅多人导出时在根目录生成交互式「总目录.html」；单人导出根目录直出 张三.html，不放多余 index
+            if (!singleMode && !summaries.isEmpty()) {
+                putEntry("总目录.html", buildIndexHtml(summaries, scopeTag, rangeLabel).getBytes("UTF-8"));
+            }
+
+            // P0 修复：仅当本次导出范围内实际命中语音转文字时才写出汇总文件，严格不含任何未选人员或时间段外的记录
+            if (!exportedVoices.isEmpty()) {
+                String voiceFileName = singleMode ? "语音转文字.txt" : "语音转文字汇总.txt";
+                putEntry(voiceFileName, buildScopedVoiceDump(scopeTag, rangeLabel).getBytes("UTF-8"));
+            }
+
+            if (wantImages && imgHelper != null) {
+                say("统计: 会话 " + chatTotal + " | 消息 " + msgTotal + " | 语音 " + voiceTotal
+                        + " (转文字 " + voiceTextHit + ") | 图片 " + imgExported
+                        + " (wxgf解码 " + imgHelper.wxgfDecodedCount
+                        + "，仅缩略图 " + imgHelper.thumbFallbackCount
+                        + "，本地无缓存 " + imgHelper.missingCount + ")");
+            } else {
+                say("统计: 会话 " + chatTotal + " | 消息 " + msgTotal + " | 语音 " + voiceTotal + " (含转文字 " + voiceTextHit + ")");
+            }
         } finally {
             try {
                 zos.close();
@@ -286,7 +366,8 @@ public class Exporter {
         return false;
     }
 
-    private void harvestVoiceText() {
+    /** 仅加载到内存作为查询索引，绝不直接全量写出 */
+    private void harvestVoiceTextIndex() {
         try {
             Cur c = db.raw("SELECT name FROM sqlite_master WHERE type='table'");
             if (c == null) return;
@@ -304,7 +385,6 @@ public class Exporter {
                 if (!p.matcher(t).find()) continue;
                 Cur r = db.raw("SELECT * FROM " + t);
                 if (r == null) continue;
-                int cnt = 0;
                 try {
                     while (r.next()) {
                         String txt = firstOf(r, new String[]{"content", "text", "transText", "result", "voiceText"});
@@ -313,18 +393,16 @@ public class Exporter {
                         for (String idCol : new String[]{"msgId", "cmsgId", "msgSvrId", "msg_id", "svrId", "fileName"}) {
                             if (r.has(idCol)) {
                                 String k = r.str(idCol);
-                                if (isNotEmpty(k)) voiceText.put(k.trim(), clean);
+                                if (isNotEmpty(k)) voiceTextIndex.put(k.trim(), clean);
                             }
                         }
-                        cnt++;
                     }
                 } finally {
                     r.close();
                 }
-                say("已读取语音转文字表 " + t + "（" + cnt + " 条）");
             }
         } catch (Throwable e) {
-            say("读取语音转文字表失败: " + e);
+            say("读取语音转文字索引失败: " + e);
         }
     }
 
@@ -395,8 +473,9 @@ public class Exporter {
         return out;
     }
 
-    private int exportChat(String talker, String name, String safe,
-                           boolean hasImgCol, boolean hasSvrCol, boolean hasTransCol) throws Exception {
+    private int exportChat(String talker, String name, String safe, boolean singleMode,
+                           boolean hasImgCol, boolean hasSvrCol, boolean hasTransCol,
+                           String[] lastTimeHolder) throws Exception {
         File fHtml = new File(workDir, safe + ".html");
         File fTxt = new File(workDir, safe + ".txt");
         File fJson = new File(workDir, safe + ".json");
@@ -406,7 +485,6 @@ public class Exporter {
         BufferedWriter wJson = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(fJson), "UTF-8"), 32 * 1024);
 
         boolean isGroup = talker != null && talker.endsWith("@chatroom");
-        boolean first = true;
         int n = 0;
 
         String cols = "msgId, createTime, type, isSend, content"
@@ -416,7 +494,7 @@ public class Exporter {
         String timeFilter = buildTimeWhere(true);
 
         try {
-            wHtml.write(head(name));
+            wHtml.write(chatHtmlHead(name, !singleMode));
             wJson.write("[");
 
             long lastTime = Long.MIN_VALUE;
@@ -467,21 +545,61 @@ public class Exporter {
                         }
 
                         String time = fmt(createTime);
+                        lastTimeHolder[0] = time;
+
                         n++;
                         msgTotal++;
 
-                        String plainText = plain(type, content, imgPath, svrId, msgId, transCol, safe, time);
-                        String cls = isSend == 1 ? "me" : "other";
+                        // 语音消息处理（仅收集当前导出范围内的转文字）
+                        String voiceTrans = null;
+                        int voiceSec = 0;
+                        if (type == 34) {
+                            voiceTotal++;
+                            voiceSec = lookupVoiceSeconds(msgId, imgPath, content);
+                            voiceTrans = bodyText(resolveVoiceText(msgId, svrId, imgPath, transCol));
+                            if (isNotEmpty(voiceTrans)) {
+                                voiceTextHit++;
+                                String entryLine = "[" + time + "] "
+                                        + (singleMode ? who : (name + " / " + who))
+                                        + (voiceSec > 0 ? (" (" + voiceSec + "秒)") : "")
+                                        + ": " + voiceTrans;
+                                exportedVoices.add(entryLine);
+                            }
+                        }
 
-                        wHtml.write("<div class='row ");
-                        wHtml.write(cls);
-                        wHtml.write("'><div class='meta'>");
-                        wHtml.write(esc(who));
-                        wHtml.write(" · ");
-                        wHtml.write(time);
-                        wHtml.write("</div><div class='bubble'>");
-                        wHtml.write(esc(plainText).replace("\n", "<br>"));
-                        wHtml.write("</div></div>\n");
+                        String prefix = singleMode ? "" : (safe + "/");
+                        String imgRelHref = null;
+                        boolean imgThumbOnly = false;
+                        boolean imgMissing = false;
+                        if (type == 3 && wantImages && imgHelper != null) {
+                            ImgHelper.ResolvedImg resolved = imgHelper.resolveAndDecode(msgId, svrId, imgPath);
+                            if (resolved != null) {
+                                imgExported++;
+                                String imgFileName = String.format(Locale.US, "%05d_%s%s", imgExported, msgId, resolved.ext);
+                                imgRelHref = "图片/" + imgFileName;
+                                try {
+                                    ImgHelper.putStoredEntry(zos, prefix + imgRelHref, resolved.data);
+                                    imgThumbOnly = resolved.thumbOnly;
+                                } catch (Throwable e) {
+                                    say("写入图片失败 " + imgFileName + ": " + e);
+                                    imgRelHref = null;
+                                    imgMissing = true;
+                                }
+                            } else {
+                                imgMissing = true;
+                            }
+                        }
+
+                        Quote quote = parseQuote(type, content);
+                        String plainText = quote != null ? quote.plainText()
+                                : buildPlain(type, content, voiceTrans, voiceSec, imgRelHref, imgThumbOnly, imgMissing);
+                        // 两个数组都按游标顺序写出，跨数据库分页时也只保留当前消息。
+                        if (n > 1) {
+                            wHtml.write(',');
+                            wJson.write(',');
+                        }
+                        wHtml.write(buildChatMessage(type, isSend, who, time, content, plainText, quote,
+                                voiceTrans, voiceSec, imgRelHref, imgThumbOnly, imgMissing));
 
                         wTxt.write("[");
                         wTxt.write(time);
@@ -491,8 +609,6 @@ public class Exporter {
                         wTxt.write(plainText);
                         wTxt.write('\n');
 
-                        if (!first) wJson.write(',');
-                        first = false;
                         wJson.write("{\"time\":\"");
                         wJson.write(time);
                         wJson.write("\",\"who\":\"");
@@ -511,7 +627,7 @@ public class Exporter {
                 if (batchCount < PAGE_SIZE) break;
             }
 
-            wHtml.write("</body></html>");
+            wHtml.write(chatHtmlFoot());
             wJson.write("]");
         } finally {
             safeClose(wHtml);
@@ -526,21 +642,34 @@ public class Exporter {
             return 0;
         }
 
-        putFileEntry("微信记录/" + safe + ".html", fHtml);
-        putFileEntry("微信记录/" + safe + ".txt", fTxt);
-        putFileEntry("微信记录/json/" + safe + ".json", fJson);
+        // 方案 A：单人直出根目录；多人按人建文件夹
+        String prefix = singleMode ? "" : (safe + "/");
+        putFileEntry(prefix + safe + ".html", fHtml);
+        putFileEntry(prefix + safe + ".txt", fTxt);
+        putFileEntry(prefix + safe + ".json", fJson);
         fHtml.delete();
         fTxt.delete();
         fJson.delete();
         return n;
     }
 
-    private String lookupVoiceText(String msgId, String svrId, String imgPath, String transCol) {
+    private String resolveVoiceText(String msgId, String svrId, String imgPath, String transCol) {
         String t = null;
-        if (isNotEmpty(msgId)) t = voiceText.get(msgId.trim());
-        if (t == null && isNotEmpty(imgPath)) t = voiceText.get(imgPath.trim());
-        if (t == null && isNotEmpty(svrId)) t = voiceText.get(svrId.trim());
+        if (isNotEmpty(msgId)) t = voiceTextIndex.get(msgId.trim());
+        if (t == null && isNotEmpty(imgPath)) t = voiceTextIndex.get(imgPath.trim());
+        if (t == null && isNotEmpty(svrId)) t = voiceTextIndex.get(svrId.trim());
         if (t == null && isNotEmpty(transCol)) t = transCol.trim();
+        if (t == null && asr != null && asr.enabled()) {
+            File src = resolveVoice(imgPath);
+            if (src != null && src.exists() && !isSilkHeader(src)) {
+                File wav = new File(workDir, "asr_" + voiceTotal + ".wav");
+                if (Amr.toWav(src, wav)) {
+                    String r = asr.transcribe(wav);
+                    if (isNotEmpty(r)) t = r.trim();
+                    wav.delete();
+                }
+            }
+        }
         return t;
     }
 
@@ -562,39 +691,199 @@ public class Exporter {
         return 0;
     }
 
-    private String plain(int type, String content, String imgPath, String svrId, String msgId,
-                         String transCol, String safe, String time) {
-        if (type == 34) {
-            voiceTotal++;
-            String vt = lookupVoiceText(msgId, svrId, imgPath, transCol);
-            if (vt == null && asr != null && asr.enabled()) {
-                File src = resolveVoice(imgPath);
-                if (src != null && src.exists() && !isSilkHeader(src)) {
-                    File wav = new File(workDir, "asr_" + voiceTotal + ".wav");
-                    if (Amr.toWav(src, wav)) {
-                        String r = asr.transcribe(wav);
-                        if (isNotEmpty(r)) {
-                            vt = r.trim();
-                            asrText.put(safe + "_" + time + "_" + voiceTotal, vt);
+    // 最多解两层，遇到消息 XML 时先提取字段，避免误解码结构。
+    private static String decodeXmlEntities(String text) {
+        if (text == null) return "";
+        for (int pass = 0; pass < 2 && text.indexOf('&') >= 0; pass++) {
+            if (isMessageXml(text)) break;
+            Matcher m = XML_ENTITY.matcher(text);
+            StringBuilder out = new StringBuilder(text.length());
+            int start = 0;
+            while (m.find()) {
+                String name = m.group(1);
+                int cp;
+                switch (name) {
+                    case "lt": cp = '<'; break;
+                    case "gt": cp = '>'; break;
+                    case "quot": cp = '"'; break;
+                    case "apos": cp = '\''; break;
+                    case "amp": cp = '&'; break;
+                    default:
+                        boolean hex = name.charAt(1) == 'x' || name.charAt(1) == 'X';
+                        try {
+                            cp = Integer.parseInt(name.substring(hex ? 2 : 1), hex ? 16 : 10);
+                        } catch (NumberFormatException e) {
+                            continue;
                         }
-                        wav.delete();
-                    }
+                        if (!isXmlChar(cp)) continue;
                 }
+                out.append(text, start, m.start()).appendCodePoint(cp);
+                start = m.end();
             }
-            int sec = lookupVoiceSeconds(msgId, imgPath, content);
-            String dur = sec > 0 ? (" " + sec + "秒") : "";
-            if (isNotEmpty(vt)) {
-                voiceTextHit++;
-                return "[语音" + dur + "] " + vt;
-            }
-            return "[语音" + dur + " (微信内未转文字)]";
+            if (start == 0) break;
+            text = out.append(text, start, text.length()).toString();
         }
-        if (content == null) content = "";
+        return text;
+    }
+
+    private static boolean isXmlChar(int cp) {
+        return cp == 9 || cp == 10 || cp == 13 || (cp >= 0x20 && cp <= 0xD7FF)
+                || (cp >= 0xE000 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0x10FFFF);
+    }
+
+    private static boolean isMessageXml(String text) {
+        return text.indexOf('<') >= 0 && MESSAGE_XML.matcher(text).find();
+    }
+
+    // 仅展开消息包装，普通正文中的尖括号留给输出层转义。
+    private String bodyText(String value) {
+        String text = decodeXmlEntities(value);
+        for (int depth = 0; depth < 2 && isMessageXml(text); depth++) {
+            String body = rawTag(text, "title");
+            if (body.isEmpty()) body = rawTag(text, "content");
+            if (body.isEmpty()) body = rawTag(text, "text");
+            if (body.isEmpty()) body = rawTag(text, "replacemsg");
+            if (body.isEmpty()) {
+                body = text.replace("<![CDATA[", "").replace("]]>", "").replaceAll("<[^>]+>", "").trim();
+            }
+            text = decodeXmlEntities(body);
+        }
+        return isMessageXml(text) || INVISIBLE_BODY.matcher(text).matches() ? "" : text;
+    }
+
+    // 每条引用只解析一次，三种输出共用同一份可显示文本。
+    private static final class Quote {
+        String reply = "";
+        String sender = "";
+        String text = UNKNOWN_QUOTE;
+
+        String plainText() {
+            String prefix = reply.isEmpty() ? "" : reply + " ";
+            return prefix + "[引用" + (sender.isEmpty() ? "" : " " + sender) + ": " + text + "]";
+        }
+    }
+
+    private Quote parseQuote(int type, String content) {
+        String xml = content == null ? "" : content;
+        if (type != 822083633 && (type == 1 || type == 3 || type == 34 || !xml.contains("refermsg"))) {
+            return null;
+        }
+        if (!xml.contains("<refermsg")) xml = decodeXmlEntities(xml);
+        Matcher start = QUOTE_START.matcher(xml);
+        int cut = start.find() ? start.start() : -1;
+        if (cut < 0 && type != 822083633) return null;
+
+        Quote quote = new Quote();
+        quote.reply = quoteText(rawTag(cut < 0 ? xml : xml.substring(0, cut), "title"));
+        int end = xml.lastIndexOf("</refermsg>");
+        if (cut < 0 || end <= cut) return quote;
+        String fragment = xml.substring(cut, end + "</refermsg>".length());
+        // 仅解析本地引用片段，拒绝文档类型和外部实体。
+        if (fragment.contains("<!DOCTYPE") || fragment.contains("<!ENTITY")) return quote;
+        // 内嵌文档声明不能直接出现在元素中，保留其后的卡片节点。
+        if (fragment.contains("<?xml")) fragment = INNER_XML_DECL.matcher(fragment).replaceFirst("$1");
+        try {
+            if (quoteParser == null) {
+                DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+                factory.setExpandEntityReferences(false);
+                quoteParser = factory.newDocumentBuilder();
+                quoteParser.setEntityResolver((publicId, systemId) -> {
+                    throw new SAXException("引用消息禁止加载外部实体");
+                });
+                quoteParser.setErrorHandler(new DefaultHandler());
+            }
+            Element ref = quoteParser.parse(new InputSource(new StringReader(fragment))).getDocumentElement();
+            quote.sender = quoteText(leafText(child(ref, "displayname"))).trim();
+            String kind = leafText(child(ref, "type")).trim();
+            quote.text = quoteSummary(kind, child(ref, "content"));
+        } catch (ParserConfigurationException | SAXException | java.io.IOException | RuntimeException e) {
+            // 损坏的引用不影响其余消息，也不把解析异常或原始内容拼入正文。
+            quoteParser = null;
+        }
+        return quote;
+    }
+
+    // 只取直接子元素，内层卡片的 type 不能决定外层引用类型。
+    private static Element child(Element parent, String name) {
+        for (Node n = parent.getFirstChild(); n != null; n = n.getNextSibling()) {
+            if (n.getNodeType() == Node.ELEMENT_NODE && name.equals(n.getNodeName())) return (Element) n;
+        }
+        return null;
+    }
+
+    private static String leafText(Element element) {
+        if (element == null) return "";
+        for (Node n = element.getFirstChild(); n != null; n = n.getNextSibling()) {
+            if (n.getNodeType() == Node.ELEMENT_NODE) return "";
+        }
+        return element.getTextContent();
+    }
+
+    private static String quoteText(String value) {
+        String text = decodeXmlEntities(value);
+        if (INVISIBLE_BODY.matcher(text).matches() || QUOTE_MARKUP.matcher(text).find()
+                || VOICE_METADATA.matcher(text).find()) return "";
+        return text;
+    }
+
+    private String quoteSummary(String kind, Element content) {
+        switch (kind) {
+            case "1": {
+                String text = quoteText(leafText(content));
+                return text.isEmpty() ? UNKNOWN_QUOTE : text;
+            }
+            case "3": return "[图片]";
+            case "34": return quoteVoice(decodeXmlEntities(leafText(content)));
+            case "43": return "[视频]";
+            case "47": return "[动画表情]";
+            case "49": {
+                if (content == null) return "[链接/文件]";
+                Element title = (Element) content.getElementsByTagName("title").item(0);
+                String value = title != null ? leafText(title)
+                        : rawTag(decodeXmlEntities(leafText(content)), "title");
+                String label = quoteText(value).trim();
+                return label.isEmpty() ? "[链接/文件]" : label;
+            }
+            default: return UNKNOWN_QUOTE;
+        }
+    }
+
+    private static String quoteVoice(String value) {
+        Matcher m = QUOTE_VOICE.matcher(value.trim());
+        if (m.matches()) {
+            try {
+                int duration = Integer.parseInt(m.group(1));
+                if (duration > 0) {
+                    // 无单位时按微信常见的 1～60 秒判断，更大的数按毫秒四舍五入。
+                    long seconds = duration <= 60 ? duration : Math.max(1L, (duration + 500L) / 1000L);
+                    return "[语音 " + seconds + "\"]";
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return "[语音]";
+    }
+
+    private String buildPlain(int type, String content, String voiceTrans, int voiceSec,
+                              String imgRelHref, boolean imgThumbOnly, boolean imgMissing) {
+        if (type == 34) {
+            String dur = voiceSec > 0 ? (" " + voiceSec + "秒") : "";
+            return isNotEmpty(voiceTrans) ? ("[语音" + dur + "] " + voiceTrans) : ("[语音" + dur + " (微信内未转文字)]");
+        }
+        if (type == 3) {
+            if (imgRelHref != null) {
+                return imgThumbOnly ? ("[图片: " + imgRelHref + " (仅本地缩略图)]") : ("[图片: " + imgRelHref + "]");
+            }
+            return imgMissing ? "[图片已过期且本地无缓存]" : "[图片]";
+        }
+        String body = parseMessageBody(type, content == null ? "" : content);
+        return isNotEmpty(body) ? body : EMPTY_BODY;
+    }
+
+    private String parseMessageBody(int type, String content) {
         switch (type) {
             case 1:
-                return content;
-            case 3:
-                return "[图片]";
+                return bodyText(content);
             case 42:
             case 66: {
                 String nick = attr(content, "nickname");
@@ -626,18 +915,123 @@ public class Exporter {
             case 805306417:
             case 922746929:
             case 285212721:
-                return parseAppMsg(type, content);
+                return parseAppMsgPlain(type, content);
         }
         String trimmed = content.trim();
         if (trimmed.startsWith("<?xml") || trimmed.startsWith("<msg") || trimmed.startsWith("<sysmsg")) {
-            String parsed = parseAppMsg(type, trimmed);
+            String parsed = parseAppMsgPlain(type, trimmed);
             if (isNotEmpty(parsed)) return parsed;
         }
-        return content;
+        return bodyText(content);
     }
 
-    private String parseAppMsg(int type, String xml) {
-        if (xml == null || xml.length() == 0) return "[" + type + "]";
+    /** 只写阅读器需要的展示字段，图片仅保存相对于会话 HTML 的 ZIP 路径。 */
+    private String buildChatMessage(int type, int isSend, String who, String time,
+                                    String content, String plainText, Quote quote, String voiceTrans, int voiceSec,
+                                    String imgRelHref, boolean imgThumbOnly, boolean imgMissing) {
+        if (content == null) content = "";
+        StringBuilder msg = new StringBuilder(128);
+        msg.append("{\"time\":\"").append(time).append('"');
+        if (type == 10000 || type == 10002 || type == 570425393 || type == 922746929) {
+            chatField(msg, "kind", "system");
+            chatField(msg, "text", plainText);
+            return msg.append('}').toString();
+        }
+
+        chatField(msg, "who", who);
+        if (isSend == 1) msg.append(",\"send\":true");
+
+        // 优先展示引用，避免被内层卡片的支付字段误判。
+        if (quote != null) {
+            chatField(msg, "kind", "quote");
+            chatField(msg, "text", quote.reply);
+            chatField(msg, "sender", quote.sender);
+            chatField(msg, "quote", quote.text);
+        } else if (type == 3 && imgRelHref != null) {
+            chatField(msg, "kind", "image");
+            chatField(msg, "src", imgRelHref);
+            if (imgThumbOnly) msg.append(",\"thumb\":true");
+        } else if (type == 3 && imgMissing) {
+            chatField(msg, "kind", "missing");
+            chatField(msg, "text", plainText);
+        } else if (type == 436207665 || (type == 49 && content.contains("<wcpayinfo>") && content.contains("<sendertitle>"))) {
+            chatField(msg, "kind", "redpacket");
+            String wish = tag(content, "sendertitle");
+            String desc = tag(content, "receivertitle");
+            chatField(msg, "text", isNotEmpty(wish) ? wish : "恭喜发财，大吉大利");
+            chatField(msg, "detail", isNotEmpty(desc) ? desc : "查看红包");
+        } else if (type == 419430449 || (type == 49 && content.contains("<feedesc>"))) {
+            chatField(msg, "kind", "transfer");
+            String fee = tag(content, "feedesc");
+            String memo = tag(content, "pay_memo");
+            chatField(msg, "text", isNotEmpty(fee) ? fee : "微信转账");
+            chatField(msg, "detail", isNotEmpty(memo) ? memo : (isSend == 1 ? "已发起转账" : "请收款"));
+        } else if (type == 34) {
+            chatField(msg, "kind", "voice");
+            msg.append(",\"seconds\":").append(voiceSec);
+            chatField(msg, "text", voiceTrans);
+        } else if (type == 1090519089 || (type == 49 && "6".equals(tag(content, "type")))) {
+            chatField(msg, "kind", "file");
+            String title = tag(content, "title");
+            String size = formatBytes(tag(content, "totallen"));
+            String ext = tag(content, "fileext").toUpperCase(Locale.US);
+            if (!isNotEmpty(ext)) ext = "FILE";
+            chatField(msg, "text", isNotEmpty(title) ? title : "文件");
+            chatField(msg, "detail", isNotEmpty(size) ? size : "微信文件");
+            chatField(msg, "ext", ext.length() > 5 ? ext.substring(0, 5) : ext);
+        } else if (type == 42 || type == 66) {
+            chatField(msg, "kind", "contact");
+            String nick = attr(content, "nickname");
+            chatField(msg, "text", isNotEmpty(nick) ? nick : "联系人名片");
+            chatField(msg, "detail", attr(content, "alias"));
+        } else if (type == 48) {
+            chatField(msg, "kind", "loc");
+            String poi = attr(content, "poiname");
+            chatField(msg, "text", isNotEmpty(poi) ? poi : "位置分享");
+            chatField(msg, "detail", attr(content, "label"));
+        } else if (type == 49 || type == 285212721 || type == 754974769 || type == 805306417) {
+            String title = tag(content, "title");
+            if (isNotEmpty(title)) {
+                chatField(msg, "kind", "link");
+                chatField(msg, "text", title);
+                String des = tag(content, "des");
+                if (isNotEmpty(des) && !des.equals(title)) {
+                    chatField(msg, "detail", des.length() > 100 ? des.substring(0, 100) + "…" : des);
+                }
+                String url = tag(content, "url");
+                if (url.startsWith("http://") || url.startsWith("https://")) chatField(msg, "href", url);
+                String source = tag(content, "sourcedisplayname");
+                chatField(msg, "source", isNotEmpty(source) ? source : (type == 754974769 ? "视频号" : "链接 / 卡片"));
+            } else {
+                chatField(msg, "text", plainText);
+            }
+        } else {
+            chatField(msg, "text", plainText);
+        }
+        return msg.append('}').toString();
+    }
+
+    private void chatField(StringBuilder out, String key, String value) {
+        // HTML 解析器会在 JSON 字符串内识别结束标签，转义 '<' 后由 JSON.parse 还原。
+        out.append(",\"").append(key).append("\":\"")
+                .append(jsonEsc(value).replace("<", "\\u003c")).append('"');
+    }
+
+    private String formatBytes(String raw) {
+        if (!isNotEmpty(raw)) return "";
+        try {
+            long b = Long.parseLong(raw.trim());
+            if (b <= 0) return "";
+            if (b < 1024) return b + " B";
+            if (b < 1024 * 1024) return String.format(Locale.US, "%.1f KB", b / 1024.0);
+            return String.format(Locale.US, "%.2f MB", b / (1024.0 * 1024.0));
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private String parseAppMsgPlain(int type, String xml) {
+        if (xml == null || xml.length() == 0) return EMPTY_BODY;
         if (type == 419430449) {
             String fee = tag(xml, "feedesc");
             String memo = tag(xml, "pay_memo");
@@ -646,23 +1040,6 @@ public class Exporter {
         if (type == 436207665) {
             String wish = tag(xml, "sendertitle");
             return "[红包" + (isNotEmpty(wish) ? (" " + wish) : "") + "]";
-        }
-        if (type == 822083633 || xml.contains("<refermsg>")) {
-            String reply = tagBefore(xml, "title", "<refermsg>");
-            String refUser = tagInside(xml, "refermsg", "displayname");
-            String refContent = tagInside(xml, "refermsg", "content");
-            if (refContent.startsWith("<") && refContent.contains("<title>")) {
-                refContent = tag(refContent, "title");
-            }
-            StringBuilder sb = new StringBuilder();
-            if (isNotEmpty(reply)) sb.append(reply);
-            if (isNotEmpty(refContent)) {
-                if (sb.length() > 0) sb.append(" ");
-                sb.append("[引用");
-                if (isNotEmpty(refUser)) sb.append(" ").append(refUser);
-                sb.append(": ").append(refContent.length() > 120 ? refContent.substring(0, 120) + "…" : refContent).append("]");
-            }
-            if (sb.length() > 0) return sb.toString();
         }
         String title = tag(xml, "title");
         String des = tag(xml, "des");
@@ -674,8 +1051,7 @@ public class Exporter {
             return "[链接/卡片] " + title;
         }
         String sys = cleanSystemText(xml);
-        if (isNotEmpty(sys) && !sys.startsWith("<")) return sys;
-        return "[消息类型:" + type + "]";
+        return isNotEmpty(sys) ? sys : EMPTY_BODY;
     }
 
     private String cleanSystemText(String s) {
@@ -687,9 +1063,9 @@ public class Exporter {
         }
         if (t.contains("<template>")) {
             String r = tag(t, "template");
-            if (isNotEmpty(r)) return r.replaceAll("<[^>]+>", "").trim();
+            if (isNotEmpty(r)) return bodyText(r.replaceAll("<[^>]+>", "").trim());
         }
-        return t.replaceAll("<[^>]+>", "").trim();
+        return bodyText(isMessageXml(t) ? t : t.replaceAll("<[^>]+>", "").trim());
     }
 
     private File resolveVoice(String imgPath) {
@@ -755,29 +1131,124 @@ public class Exporter {
         }
     }
 
-    private String voiceTextDump() {
+    /** 仅输出本次导出范围内（选定人 + 时间段）命中的语音转文字 */
+    private String buildScopedVoiceDump(String scopeTag, String rangeLabel) {
         StringBuilder sb = new StringBuilder();
-        if (!asrText.isEmpty()) {
-            sb.append("【本次在线转写】\n");
-            for (Map.Entry<String, String> e : asrText.entrySet()) {
-                sb.append(e.getKey()).append("\t").append(e.getValue()).append('\n');
-            }
-            sb.append('\n');
-        }
-        sb.append("微信语音转文字结果（来自 VoiceTransText 表，共 ").append(voiceText.size()).append(" 条索引）\n\n");
-        if (voiceText.isEmpty()) {
-            sb.append("数据库里暂未发现已转文字的语音。\n");
-            sb.append("提示：微信只会在你对语音点过「转文字」后落库；如需批量自动转写，可在 config.txt 配置 asr_url。\n");
-        } else {
-            Set<String> seen = new HashSet<String>();
-            for (Map.Entry<String, String> e : voiceText.entrySet()) {
-                String line = e.getValue();
-                if (seen.add(e.getKey() + "|" + line)) {
-                    sb.append(e.getKey()).append("\t").append(line).append('\n');
-                }
-            }
+        sb.append("微信语音转文字汇总（对象：").append(scopeTag)
+                .append(" | 时间：").append(rangeLabel)
+                .append(" | 共 ").append(exportedVoices.size()).append(" 条）\n")
+                .append("========================================\n\n");
+        for (String line : exportedVoices) {
+            sb.append(line).append('\n');
         }
         return sb.toString();
+    }
+
+    /** 多人导出根目录交互式总目录（带搜索与统计） */
+    private String buildIndexHtml(List<ChatSummary> list, String scopeTag, String rangeLabel) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("<!doctype html><html><head><meta charset='utf-8'>")
+                .append("<meta name='viewport' content='width=device-width,initial-scale=1'>")
+                .append("<title>微信聊天记录总目录</title><style>")
+                .append("body{font-family:-apple-system,'PingFang SC',sans-serif;background:#f2f7f4;color:#111827;margin:0;padding:16px}")
+                .append(".wrap{max-width:760px;margin:0 auto}")
+                .append(".hero{background:#fff;border:1px solid #dce7e0;border-radius:14px;padding:16px 18px;margin-bottom:14px}")
+                .append(".hero h2{margin:0 0 6px;font-size:20px}.meta{color:#6b7280;font-size:13px;line-height:1.6}")
+                .append(".search{width:100%;box-sizing:border-box;padding:10px 14px;border:1px solid #d1dfd7;border-radius:10px;font-size:14px;margin-bottom:12px;outline:none}")
+                .append(".search:focus{border-color:#07c160}")
+                .append(".list{background:#fff;border:1px solid #dce7e0;border-radius:14px;overflow:hidden}")
+                .append(".item{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid #edf2ef;gap:12px}")
+                .append(".item:last-child{border-bottom:none}")
+                .append(".name{font-size:15px;font-weight:600;color:#111827;text-decoration:none}")
+                .append(".sub{font-size:12px;color:#6b7280;margin-top:2px}")
+                .append(".ops a{display:inline-block;padding:5px 10px;border-radius:8px;font-size:12px;text-decoration:none;margin-left:6px}")
+                .append(".btn-h{background:#e6f9ee;color:#069e4e;font-weight:600}")
+                .append(".btn-t{background:#f3f4f6;color:#374151}")
+                .append("</style></head><body><div class='wrap'>")
+                .append("<div class='hero'><h2>微信聊天记录总目录</h2>")
+                .append("<div class='meta'>对象：").append(esc(scopeTag))
+                .append(" · 时间：").append(esc(rangeLabel))
+                .append("<br>共 <b>").append(chatTotal).append("</b> 个会话，<b>").append(msgTotal)
+                .append("</b> 条消息，<b>").append(voiceTextHit).append("</b> 条语音转文字</div></div>")
+                .append("<input class='search' id='q' placeholder='搜索联系人或群聊名称…' oninput='f()'>")
+                .append("<div class='list' id='list'>");
+        for (ChatSummary s : list) {
+            String encFolder = urlSeg(s.folder);
+            sb.append("<div class='item' data-k='").append(esc(s.name.toLowerCase(Locale.US))).append("'>")
+                    .append("<div><a class='name' href='").append(encFolder).append("/").append(encFolder).append(".html'>")
+                    .append(esc(s.name)).append("</a><div class='sub'>")
+                    .append(s.count).append(" 条消息");
+            if (isNotEmpty(s.lastTime)) sb.append(" · 最近 ").append(esc(s.lastTime));
+            sb.append("</div></div><div class='ops'>")
+                    .append("<a class='btn-h' href='").append(encFolder).append("/").append(encFolder).append(".html'>阅读</a>")
+                    .append("<a class='btn-t' href='").append(encFolder).append("/").append(encFolder).append(".txt'>TXT</a>")
+                    .append("</div></div>");
+        }
+        sb.append("</div></div><script>function f(){var v=document.getElementById('q').value.trim().toLowerCase();")
+                .append("document.querySelectorAll('#list .item').forEach(function(el){")
+                .append("el.style.display=!v||el.dataset.k.indexOf(v)>=0?'flex':'none';});}</script></body></html>");
+        return sb.toString();
+    }
+
+    private String chatHtmlHead(String title, boolean showBack) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("<!doctype html><html><head><meta charset='utf-8'>")
+                .append("<meta name='viewport' content='width=device-width,initial-scale=1'>")
+                .append("<title>").append(esc(title)).append("</title><style>")
+                .append("body{font-family:-apple-system,'PingFang SC',sans-serif;background:#ededed;margin:0;padding:0;color:#111827}")
+                .append(".topbar{position:sticky;top:0;z-index:10;background:#f7f7f7;border-bottom:1px solid #e5e5e5;padding:10px 14px;display:flex;align-items:center;gap:10px}")
+                .append(".back{color:#07c160;text-decoration:none;font-weight:600;font-size:14px;white-space:nowrap}")
+                .append(".ttl{font-size:16px;font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}")
+                .append(".q{width:130px;padding:6px 10px;border:1px solid #d9d9d9;border-radius:8px;font-size:13px;background:#fff;outline:none}")
+                .append(".q:focus{border-color:#07c160;width:180px}")
+                .append(".chat{max-width:780px;margin:0 auto;padding:12px 12px 36px}")
+                .append(".day-sep{text-align:center;margin:16px 0 10px}")
+                .append(".day-sep span{background:#dadada;color:#fff;font-size:12px;padding:3px 10px;border-radius:6px}")
+                .append(".sys-row{text-align:center;margin:10px 0}")
+                .append(".sys-pill{display:inline-block;background:rgba(0,0,0,.06);color:#6b7280;font-size:12px;padding:4px 10px;border-radius:6px;max-width:85%}")
+                .append(".row,.sys-row{content-visibility:auto;contain-intrinsic-size:auto 72px}")
+                .append(".row{margin:10px 0;display:flex;flex-direction:column}")
+                .append(".row.me{align-items:flex-end}.row.other{align-items:flex-start}")
+                .append(".meta{font-size:11px;color:#8c8c8c;margin:0 4px 3px}")
+                .append(".bubble{max-width:78%;background:#fff;border-radius:8px;padding:9px 12px;font-size:15px;line-height:1.5;word-break:break-word;box-shadow:0 1px 1px rgba(0,0,0,.04)}")
+                .append(".row.me .bubble{background:#95ec69}")
+                .append(".quote-box{margin-top:6px;padding:6px 8px;background:rgba(0,0,0,.06);border-radius:6px;font-size:12px;color:#4b5563;line-height:1.4}")
+                .append(".voice-bar{display:flex;align-items:center;justify-content:space-between;font-size:14px;font-weight:500}")
+                .append(".voice-ico{font-weight:700;letter-spacing:-1px;margin-right:8px}")
+                .append(".voice-txt{margin-top:6px;padding-top:6px;border-top:1px solid rgba(0,0,0,.08);font-size:14px;color:#1f2937}")
+                .append(".voice-empty{font-size:12px;color:#6b7280}")
+                .append(".card{width:248px;max-width:80%;border-radius:8px;overflow:hidden;box-shadow:0 1px 2px rgba(0,0,0,.08);background:#fff}")
+                .append(".card-redpacket .rp-top{background:#fa9d3b;color:#fff;padding:12px;display:flex;align-items:center;gap:10px}")
+                .append(".card-transfer .rp-top{background:#f39c38;color:#fff;padding:12px;display:flex;align-items:center;gap:10px}")
+                .append(".rp-icon,.tr-icon{width:38px;height:38px;border-radius:8px;background:#e6503b;color:#ffe4a0;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:20px;flex-shrink:0}")
+                .append(".tr-icon{background:rgba(255,255,255,.22);color:#fff;border:1.5px solid #fff;border-radius:50%}")
+                .append(".rp-title{font-size:15px;font-weight:600;line-height:1.3}.rp-sub{font-size:12px;opacity:.9;margin-top:2px}")
+                .append(".rp-foot,.card-foot{background:#fff;color:#8c8c8c;font-size:11px;padding:6px 12px;border-top:1px solid #f0f0f0}")
+                .append(".file-body{padding:12px;display:flex;align-items:center;gap:10px}")
+                .append(".file-meta{flex:1;min-width:0}.file-title{font-size:14px;font-weight:600;color:#111827;word-break:break-all}")
+                .append(".file-size{font-size:12px;color:#6b7280;margin-top:3px}")
+                .append(".file-badge{padding:6px 8px;border-radius:6px;background:#e6f9ee;color:#069e4e;font-size:11px;font-weight:700;flex-shrink:0}")
+                .append(".contact-ava,.loc-ico{width:38px;height:38px;border-radius:8px;background:#eef2ff;color:#2563eb;display:flex;align-items:center;justify-content:center;font-weight:700;flex-shrink:0}")
+                .append(".card-link{padding-top:10px}.link-title{display:block;padding:0 12px;font-size:14px;font-weight:600;color:#111827;text-decoration:none;line-height:1.4}")
+                .append("a.link-title:hover{color:#07c160}.link-des{padding:4px 12px 10px;font-size:12px;color:#6b7280;line-height:1.45}")
+                .append(".img-wrap{max-width:250px;background:#fff;padding:4px;border-radius:10px;box-shadow:0 1px 2px rgba(0,0,0,.08)}")
+                .append(".chat-img{display:block;max-width:240px;max-height:320px;width:auto;height:auto;object-fit:contain;border-radius:7px;cursor:zoom-in}")
+                .append(".img-cap{font-size:11px;color:#9ca3af;padding:4px 4px 1px;text-align:center}")
+                .append(".img-miss{color:#6b7280;font-size:13px}")
+                .append(".lb{display:none;position:fixed;inset:0;background:rgba(0,0,0,.86);z-index:99;align-items:center;justify-content:center;padding:16px}")
+                .append(".lb img{max-width:96vw;max-height:94vh;object-fit:contain;border-radius:6px}")
+                .append("</style></head><body><div class='topbar'>");
+        if (showBack) sb.append("<a class='back' href='../总目录.html'>‹ 总目录</a>");
+        sb.append("<div class='ttl'>").append(esc(title)).append("</div>")
+                .append("<input class='q' id='q' placeholder='页内搜索…'></div>")
+                .append("<div class='chat' id='chat'></div><div id='sentinel' style='height:1px'></div>")
+                .append("<div class='lb' id='lb'><img id='lbi' loading='lazy' decoding='async'></div>")
+                .append("<script id=\"chat-data\" type=\"application/json\">[");
+        return sb.toString();
+    }
+
+    private String chatHtmlFoot() {
+        return "]</script><script>\n" + ChatScript.SOURCE + "</script></body></html>";
     }
 
     private void publish(File zip) {
@@ -796,9 +1267,10 @@ public class Exporter {
         }
     }
 
-    private String uniqueSafeName(String name, String talker) {
-        String base = safeName(name) + "_" + safeName(talker);
-        if (base.length() > 72) base = base.substring(0, 72);
+    /** 仅用干净备注/昵称命名，遇到重名时追加 _2 / _3，不再拼接丑陋的 wxid 后缀 */
+    private String uniqueCleanName(String name) {
+        String base = safeName(name);
+        if (base.length() > 48) base = base.substring(0, 48);
         String cand = base;
         int idx = 2;
         while (!usedSafeNames.add(cand)) {
@@ -808,23 +1280,12 @@ public class Exporter {
         return cand;
     }
 
-    private String head(String title) {
-        return "<!doctype html><html><head><meta charset='utf-8'>"
-                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                + "<title>" + esc(title) + "</title><style>"
-                + "body{font-family:-apple-system,'PingFang SC',sans-serif;background:#ededed;margin:0;padding:12px}"
-                + ".row{margin:10px 0;display:flex;flex-direction:column}"
-                + ".row.me{align-items:flex-end}.row.other{align-items:flex-start}"
-                + ".meta{font-size:12px;color:#999;margin-bottom:3px}"
-                + ".bubble{max-width:78%;background:#fff;border-radius:8px;padding:9px 12px;font-size:15px;line-height:1.45;word-break:break-word}"
-                + ".row.me .bubble{background:#95ec69}"
-                + ".list{background:#fff;border-radius:8px;padding:6px 12px}"
-                + ".item{padding:10px 0;border-bottom:1px solid #f0f0f0;font-size:15px}"
-                + ".item:last-child{border-bottom:none}"
-                + ".cnt{color:#888;font-size:13px}"
-                + ".sum{color:#666;font-size:13px;margin-top:18px}"
-                + "a{color:#576b95;text-decoration:none}"
-                + "</style></head><body><h3>" + esc(title) + "</h3>";
+    private String urlSeg(String s) {
+        try {
+            return java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20");
+        } catch (Throwable ignored) {
+            return s;
+        }
     }
 
     private String nameOf(String talker) {
@@ -832,9 +1293,11 @@ public class Exporter {
     }
 
     private String safeName(String s) {
-        if (s == null) return "x";
-        String r = s.replaceAll("[\\\\/:*?\"<>|\\s]", "_");
-        return r.length() == 0 ? "x" : r;
+        if (s == null) return "未命名";
+        String r = s.replaceAll("[\\\\/:*?\"<>|\\s]", "_").replaceAll("_+", "_");
+        if (r.startsWith("_")) r = r.substring(1);
+        if (r.endsWith("_")) r = r.substring(0, r.length() - 1);
+        return r.length() == 0 ? "未命名" : r;
     }
 
     private String fmt(long t) {
@@ -844,6 +1307,19 @@ public class Exporter {
     }
 
     private String tag(String xml, String t) {
+        String value = rawTag(xml, t);
+        // 只解码显示字段，保留引用子树、链接和结构字段的原始内容。
+        switch (t) {
+            case "title": case "des": case "sourcedisplayname": case "fileext":
+            case "sendertitle": case "receivertitle": case "feedesc": case "pay_memo":
+            case "replacemsg":
+                return bodyText(value);
+            default:
+                return value;
+        }
+    }
+
+    private String rawTag(String xml, String t) {
         try {
             int i = xml.indexOf("<" + t + ">");
             if (i < 0) return "";
@@ -855,22 +1331,10 @@ public class Exporter {
         }
     }
 
-    private String tagBefore(String xml, String t, String stopMarker) {
-        int cut = xml.indexOf(stopMarker);
-        String sub = cut > 0 ? xml.substring(0, cut) : xml;
-        return tag(sub, t);
-    }
-
-    private String tagInside(String xml, String parent, String child) {
-        String body = tag(xml, parent);
-        if (body.length() == 0) return "";
-        return tag(body, child);
-    }
-
     private String attr(String xml, String key) {
         try {
             Matcher m = Pattern.compile(key + "\\s*=\\s*\"([^\"]*)\"").matcher(xml);
-            if (m.find()) return m.group(1);
+            if (m.find()) return bodyText(m.group(1));
         } catch (Throwable ignored) {
         }
         return "";
@@ -906,7 +1370,26 @@ public class Exporter {
 
     private String jsonEsc(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "");
+        StringBuilder out = null;
+        int start = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0x20 && c != '"' && c != '\\') continue;
+            if (out == null) out = new StringBuilder(s.length() + 8);
+            out.append(s, start, i);
+            switch (c) {
+                case '"': case '\\': out.append('\\').append(c); break;
+                case '\n': out.append("\\n"); break;
+                case '\r': out.append("\\r"); break;
+                case '\t': out.append("\\t"); break;
+                case '\b': out.append("\\b"); break;
+                case '\f': out.append("\\f"); break;
+                default: out.append("\\u00").append(Character.forDigit(c >> 4, 16))
+                        .append(Character.forDigit(c & 15, 16));
+            }
+            start = i + 1;
+        }
+        return out == null ? s : out.append(s, start, s.length()).toString();
     }
 
     private void say(String s) {

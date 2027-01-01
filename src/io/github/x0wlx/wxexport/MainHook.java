@@ -179,8 +179,8 @@ public class MainHook extends XposedModule {
 
         Status.attach(app, pn, new Status.Listener() {
             @Override
-            public void onExportNow(final long startMs, final long endMs, final List<String> talkers) {
-                launchRunner(app, finalCl, true, startMs, endMs, talkers);
+            public void onExportNow(final long startMs, final long endMs, final boolean wantImages, final List<String> talkers) {
+                launchRunner(app, finalCl, true, startMs, endMs, wantImages, talkers);
             }
 
             @Override
@@ -197,16 +197,17 @@ public class MainHook extends XposedModule {
         });
         Status.stage("已挂载", "模块已注入微信，正在连接数据库…");
 
-        launchRunner(app, finalCl, false, 0L, 0L, null);
+        launchRunner(app, finalCl, false, 0L, 0L, false, null);
     }
 
     private void launchRunner(final Context app, final ClassLoader cl, final boolean force,
-                              final long startMs, final long endMs, final List<String> filterTalkers) {
+                              final long startMs, final long endMs, final boolean wantImages,
+                              final List<String> filterTalkers) {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    new Runner(app, cl, force, startMs, endMs, filterTalkers).run();
+                    new Runner(app, cl, force, startMs, endMs, wantImages, filterTalkers).run();
                 } catch (Throwable e) {
                     log(Log.ERROR, TAG, "run failed", e);
                     Status.stage("出错", "导出异常: " + e.getMessage());

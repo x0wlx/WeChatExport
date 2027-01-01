@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- MD3 柔和微信绿 Tonal 色板（深色模式：绿调深炭灰阶差） -->
+    <color name="md3_surface">#101412</color>
+    <color name="md3_surface_container">#181E1B</color>
+    <color name="md3_surface_container_high">#222B26</color>
+
+    <color name="md3_primary">#8BD6A4</color>
+    <color name="md3_on_primary">#00391D</color>
+    <color name="md3_primary_container">#1F4E33</color>
+    <color name="md3_on_primary_container">#C6F5D3</color>
+
+    <color name="md3_error_container">#93000A</color>
+    <color name="md3_on_error_container">#FFDAD6</color>
+
+    <color name="md3_on_surface">#DFE4DE</color>
+    <color name="md3_on_surface_variant">#A9B4AC</color>
+    <color name="md3_outline">#849087</color>
+    <color name="md3_outline_variant">#3B453F</color>
+
+    <!-- Hero 内嵌路径条（surfaceContainerHigh #222B26） -->
+    <color name="md3_hero_strip_bg">#222B26</color>
+    <color name="md3_hero_strip_fg">#C0C9C1</color>
+
+    <color name="md3_ripple">#1FDFF0E3</color>
+    <color name="md3_ripple_on_primary">#2600391D</color>
+</resources>

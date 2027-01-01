@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- MD3 柔和微信绿 Tonal 色板（浅色模式） -->
+    <color name="md3_surface">#F6FBF5</color>
+    <color name="md3_surface_container">#EAEFE9</color>
+    <color name="md3_surface_container_high">#E1E7E0</color>
+
+    <color name="md3_primary">#226A43</color>
+    <color name="md3_on_primary">#FFFFFF</color>
+    <color name="md3_primary_container">#C6F3D5</color>
+    <color name="md3_on_primary_container">#002110</color>
+
+    <color name="md3_error_container">#FFDAD6</color>
+    <color name="md3_on_error_container">#410002</color>
+
+    <color name="md3_on_surface">#171D19</color>
+    <color name="md3_on_surface_variant">#49534C</color>
+    <color name="md3_outline">#717972</color>
+    <color name="md3_outline_variant">#C0C9C0</color>
+
+    <!-- Hero 内嵌路径条（浅色用 surface，消除绿上叠绿） -->
+    <color name="md3_hero_strip_bg">#F6FBF5</color>
+    <color name="md3_hero_strip_fg">#404942</color>
+
+    <color name="md3_ripple">#16002110</color>
+    <color name="md3_ripple_on_primary">#29FFFFFF</color>
+</resources>

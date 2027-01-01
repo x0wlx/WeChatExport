@@ -14,6 +14,7 @@ import java.util.List;
  */
 public class Status {
 
+    public static final String MODULE_VER = "2.7.2";
     public static final String TARGET_PKG = "io.github.x0wlx.wxexport";
     public static final String WECHAT_PKG = "com.tencent.mm";
     public static final String ACTION_STATUS = TARGET_PKG + ".ACTION_STATUS";
@@ -23,7 +24,7 @@ public class Status {
     public static final String ACTION_EXPORT_NOW = TARGET_PKG + ".ACTION_EXPORT_NOW";
 
     public interface Listener {
-        void onExportNow(long startMs, long endMs, List<String> talkers);
+        void onExportNow(long startMs, long endMs, boolean wantImages, List<String> talkers);
         void onLoadContacts();
     }
 
@@ -67,8 +68,9 @@ public class Status {
                         if (ACTION_EXPORT_NOW.equals(act)) {
                             long startMs = intent.getLongExtra("startMs", 0L);
                             long endMs = intent.getLongExtra("endMs", 0L);
+                            boolean wantImages = intent.getBooleanExtra("images", false);
                             ArrayList<String> talkers = intent.getStringArrayListExtra("talkers");
-                            if (cb != null) cb.onExportNow(startMs, endMs, talkers);
+                            if (cb != null) cb.onExportNow(startMs, endMs, wantImages, talkers);
                         } else if (ACTION_LOAD_CONTACTS.equals(act)) {
                             if (cachedContactsTsv.length() > 0) emitContacts(cachedContactsTsv);
                             if (cb != null) cb.onLoadContacts();
@@ -164,6 +166,7 @@ public class Status {
             i.putExtra("total", total);
             i.putExtra("proc", proc);
             i.putExtra("log", logTail);
+            i.putExtra("hookVer", MODULE_VER);
             i.putExtra("ts", System.currentTimeMillis());
             c.sendBroadcast(i);
         } catch (Throwable ignored) {
@@ -188,12 +191,13 @@ public class Status {
         }
     }
 
-    public static void requestExportNow(Context uiCtx, long startMs, long endMs, ArrayList<String> talkers) {
+    public static void requestExportNow(Context uiCtx, long startMs, long endMs, boolean wantImages, ArrayList<String> talkers) {
         try {
             Intent i = new Intent(ACTION_EXPORT_NOW);
             i.setPackage(WECHAT_PKG);
             i.putExtra("startMs", startMs);
             i.putExtra("endMs", endMs);
+            i.putExtra("images", wantImages);
             if (talkers != null && !talkers.isEmpty()) {
                 i.putStringArrayListExtra("talkers", talkers);
             }
