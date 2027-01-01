@@ -7,7 +7,7 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="33" />
 
     <application
-        android:label="微信记录导出"
+        android:label="微信聊天记录导出"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:description="@string/module_description"
@@ -17,7 +17,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:label="微信记录导出"
+            android:label="微信聊天记录导出"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

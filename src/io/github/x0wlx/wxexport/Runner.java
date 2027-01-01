@@ -200,7 +200,7 @@ public class Runner {
             stateLog(db);
             String rangeDesc = Exporter.formatRangeLabel(startMs, endMs);
             String modeDesc = wantImages ? "文字+语音转文字+图片" : "纯文字+语音转文字";
-            toast("微信记录导出：开始（" + modeDesc + " · " + rangeDesc + "）");
+            toast("微信聊天记录导出：开始（" + modeDesc + " · " + rangeDesc + "）");
             Status.stage("导出中", "正在读取会话（" + modeDesc + " · " + rangeDesc + "）…");
 
             Exporter ex = new Exporter(ctx, cl, db, userDir, log, startMs, endMs, wantImages,

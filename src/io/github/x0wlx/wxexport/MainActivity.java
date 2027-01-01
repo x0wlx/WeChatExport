@@ -332,8 +332,8 @@ public class MainActivity extends Activity {
         titleWrap.setGravity(Gravity.BOTTOM);
 
         TextView tvTitle = new TextView(this);
-        tvTitle.setText("微信记录导出");
-        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        tvTitle.setText("微信聊天记录导出");
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         tvTitle.setTypeface(TF_MEDIUM);
         tvTitle.setTextColor(cOnSurface);
         titleWrap.addView(tvTitle);
